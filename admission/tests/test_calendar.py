@@ -22,6 +22,18 @@ _MARK = "ZZCAL"
 _PROG = "ZZCALPROG"   # programme isolé pour le catalogue candidat
 
 
+def _j(n):
+    """MANDAT-17, X8 (D-ADM-TEST-CALENDRIER-DATE-01) : une date à n jours du jour de la passe.
+    Les sessions ouvertes du jeu suivent le jour : ouverture il y a six mois, clôture proposée au
+    plus à +45 j, ÉPREUVE à +60 j (toujours après la clôture, A07), résultats du bac à +90 j. Avant,
+    l'épreuve était fixée au 2026-12-20 et la clôture calculée depuis le jour : la session devenait
+    incohérente à mesure que le jour avançait (rouge dès le 01/12, toute la classe au 11/12)."""
+    return str(add_days(nowdate(), n))
+
+
+OUVERTURE, EPREUVE, REPORT, BAC = -180, 60, 81, 90
+
+
 def _purge():
     apps = frappe.get_all("Admission Applicant", filters={"applicant_name": ["like", f"{_MARK}%"]}, pluck="name")
     for a in apps:
@@ -60,9 +72,9 @@ class TestCalendarState(FrappeTestCase):
             "programme_code": programme,
             "programme_label": "Cycle test",
             "academic_year": "2026-2027",
-            "opens_on": "2026-06-01",
-            "closes_on": closes_on or "2026-12-01",
-            "bac_results_date": "2027-01-15",
+            "opens_on": _j(OUVERTURE),
+            "closes_on": closes_on or _j(30),
+            "bac_results_date": _j(BAC),
             "application_fee_xof": 10000,
             # heures réelles : sinon les Time non renseignés valent nowtime() (défaut Frappe) →
             # faux positif de cohérence dès qu'un exam_date est posé sur la session.
@@ -138,15 +150,15 @@ class TestCalendarState(FrappeTestCase):
     #    un save qui la REPORTE passe — la règle vit dans validate(), pas que dans l'endpoint ─
     def test_validate_blocks_direct_advance_allows_postpone(self):
         s = self._session("V", state="Open", closes_on=add_days(nowdate(), 30))
-        frappe.db.set_value("Admission Session", s.name, "exam_date", "2026-09-20", update_modified=False)
+        frappe.db.set_value("Admission Session", s.name, "exam_date", _j(EPREUVE), update_modified=False)
         doc = frappe.get_doc("Admission Session", s.name)
-        doc.exam_date = "2026-09-10"   # avance → refusé par validate()
+        doc.exam_date = _j(EPREUVE - 10)   # avance (toujours après la clôture) → refusé par validate()
         with self.assertRaises(frappe.ValidationError):
             doc.save(ignore_permissions=True)
         doc = frappe.get_doc("Admission Session", s.name)
-        doc.exam_date = "2026-09-30"   # report → accepté
+        doc.exam_date = _j(EPREUVE + 10)   # report → accepté
         doc.save(ignore_permissions=True)
-        self.assertEqual(str(frappe.db.get_value("Admission Session", s.name, "exam_date")), "2026-09-30")
+        self.assertEqual(str(frappe.db.get_value("Admission Session", s.name, "exam_date")), _j(EPREUVE + 10))
 
 
 class TestCalendarRules(FrappeTestCase):
@@ -359,9 +371,9 @@ class TestCalendarMakerChecker(FrappeTestCase):
         return frappe.get_doc({
             "doctype": "Admission Session", "session_code": f"{_MARK}-{suffix}",
             "label": f"S {suffix}", "programme_code": _PROG, "programme_label": "Cycle test",
-            "academic_year": "2026-2027", "opens_on": "2026-06-01",
-            "closes_on": closes_on or add_days(nowdate(), 10), "bac_results_date": "2027-01-15",
-            "application_fee_xof": 10000, "exam_date": "2026-12-20",
+            "academic_year": "2026-2027", "opens_on": _j(OUVERTURE),
+            "closes_on": closes_on or add_days(nowdate(), 10), "bac_results_date": _j(BAC),
+            "application_fee_xof": 10000, "exam_date": _j(EPREUVE),
             "exam_call_time": "07:30:00", "exam_start_time": "08:00:00", "lifecycle_state": "Open",
         }).insert(ignore_permissions=True)
 
@@ -423,20 +435,20 @@ class TestCalendarMakerChecker(FrappeTestCase):
     def test_propose_bac_immediate_no_pending(self):
         from admission.api.calendar import _propose_changes
         s = self._open_session("BAC")
-        _propose_changes(s.name, {"bac_results_date": "2027-02-01"})
+        _propose_changes(s.name, {"bac_results_date": _j(BAC + 17)})
         doc = frappe.get_doc("Admission Session", s.name)
-        self.assertEqual(str(doc.bac_results_date), "2027-02-01")   # appliqué direct
+        self.assertEqual(str(doc.bac_results_date), _j(BAC + 17))   # appliqué direct
         self.assertEqual(len(doc.pending_changes), 0)               # aucun pending
 
     # ── Report d'épreuve : pending puis validation applique la nouvelle date ────
     def test_propose_exam_postpone_then_validate(self):
         from admission.api.calendar import _propose_changes, _validate_changes
         s = self._open_session("EXAM")
-        _propose_changes(s.name, {"exam_date": "2027-01-10"})
+        _propose_changes(s.name, {"exam_date": _j(REPORT)})
         doc = frappe.get_doc("Admission Session", s.name)
-        self.assertEqual(str(doc.exam_date), "2026-12-20")   # ancienne date tant que non validé
+        self.assertEqual(str(doc.exam_date), _j(EPREUVE))   # ancienne date tant que non validé
         res = _validate_changes(s.name)
-        self.assertEqual(str(frappe.db.get_value("Admission Session", s.name, "exam_date")), "2027-01-10")
+        self.assertEqual(str(frappe.db.get_value("Admission Session", s.name, "exam_date")), _j(REPORT))
         self.assertTrue(res["reissue_triggered"])   # un champ d'épreuve a changé
 
     # ── Rejet : la Direction écarte les propositions, l'ancienne valeur demeure ──
@@ -469,8 +481,8 @@ class TestCalendarReissue(FrappeTestCase):
         self.session = frappe.get_doc({
             "doctype": "Admission Session", "session_code": f"{_MARK}-RS",
             "label": "Prépa concours", "programme_code": _PROG, "programme_label": "Cycle Préparatoire",
-            "academic_year": "2026-2027", "opens_on": "2026-06-01", "closes_on": add_days(nowdate(), 10),
-            "bac_results_date": "2027-01-15", "application_fee_xof": 10000, "exam_date": "2026-12-20",
+            "academic_year": "2026-2027", "opens_on": _j(OUVERTURE), "closes_on": add_days(nowdate(), 10),
+            "bac_results_date": _j(BAC), "application_fee_xof": 10000, "exam_date": _j(EPREUVE),
             "exam_call_time": "07:30:00", "exam_start_time": "08:00:00", "lifecycle_state": "Open",
         }).insert(ignore_permissions=True)
         # un convoqué : frais 1 CONFIRMÉ, convocation déjà envoyée (drapeau posé)
@@ -495,7 +507,7 @@ class TestCalendarReissue(FrappeTestCase):
     @patch("frappe.sendmail")
     def test_exam_postpone_reissues_with_explicit_subject(self, mock_sendmail):
         from admission.api.calendar import _propose_changes, _validate_changes
-        _propose_changes(self.session.name, {"exam_date": "2027-01-10"})
+        _propose_changes(self.session.name, {"exam_date": _j(REPORT)})
         res = _validate_changes(self.session.name)
         self.assertTrue(res["reissue_triggered"])
         self.assertEqual(mock_sendmail.call_count, 1)
@@ -532,8 +544,8 @@ class TestCoherenceA07(FrappeTestCase):
         return frappe.get_doc({
             "doctype": "Admission Session", "session_code": f"{_MARK}-COH",
             "label": "Coh", "programme_code": _PROG, "programme_label": "Cycle test",
-            "academic_year": "2026-2027", "opens_on": "2026-06-01", "closes_on": closes,
-            "bac_results_date": "2027-01-15", "application_fee_xof": 10000, "exam_date": exam,
+            "academic_year": "2026-2027", "opens_on": _j(OUVERTURE), "closes_on": closes,
+            "bac_results_date": _j(BAC), "application_fee_xof": 10000, "exam_date": exam,
             "exam_call_time": "07:30:00", "exam_start_time": "08:00:00", "lifecycle_state": "Open",
         }).insert(ignore_permissions=True)
 
@@ -667,8 +679,8 @@ class TestCalendarView(FrappeTestCase):
         self.open = frappe.get_doc({
             "doctype": "Admission Session", "session_code": f"{_MARK}-VO", "label": "Open view",
             "programme_code": _PROG, "programme_label": "Cycle test", "academic_year": "2026-2027",
-            "opens_on": "2026-06-01", "closes_on": add_days(nowdate(), 10), "bac_results_date": "2027-01-15",
-            "application_fee_xof": 10000, "exam_date": "2026-12-20",
+            "opens_on": _j(OUVERTURE), "closes_on": _j(10), "bac_results_date": _j(BAC),
+            "application_fee_xof": 10000, "exam_date": _j(EPREUVE),
             "exam_call_time": "07:30:00", "exam_start_time": "08:00:00", "lifecycle_state": "Open",
         }).insert(ignore_permissions=True)
         frappe.db.commit()
