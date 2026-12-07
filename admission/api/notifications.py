@@ -12,6 +12,7 @@ de suivi générique. L'OTP reste exigé à l'arrivée pour les actions (double 
 """
 
 import json
+import re
 
 import frappe
 from frappe.utils import date_diff, escape_html, format_date, now_datetime
@@ -543,14 +544,26 @@ def send_offline_submission(applicant, fee, mode, reminder=False, fee_label="fra
 # ── INS — inscription confirmée (M4) ──────────────────────────────────────────
 
 
+_MATRICULE_RE = re.compile(r"^E(\d{2})(\d{2})(\d{4})(\d)$")
+
+
+def format_matricule(student_id):
+    """D-MATRICULE-04 (L3-a, DEC-352, DEC-373) : le matricule `E AA PS NNNN C` affiché par groupes
+    (`E261100424` → `E26 11 0042 4`). Toute autre valeur est rendue telle quelle (le campus est
+    l'autorité du numéro ; l'admission ne le recalcule ni ne le juge)."""
+    m = _MATRICULE_RE.match(student_id or "")
+    return f"E{m[1]} {m[2]} {m[3]} {m[4]}" if m else student_id
+
+
 def send_enrolled(applicant, student_id=None):
-    """Félicitations inscription (ACC→INS). NON-BLOQUANT. `student_id` optionnel
-    (créé en asynchrone côté campus — souvent inconnu au moment de l'envoi)."""
+    """Félicitations inscription (ACC→INS). NON-BLOQUANT. `student_id` optionnel : réglage
+    `identity_emitter_enabled` éteint, il est inconnu à l'envoi (INS) ; allumé, c'est le
+    matricule que le campus renvoie à l'accusé du pont (L3-a, Q-M-5), affiché par groupes."""
     nom = _full_name(applicant)
     prog = _programme(applicant)
     meta = [("Étudiant", nom)]
     if student_id:
-        meta.append(("N° étudiant", student_id, True))
+        meta.append(("N° étudiant", format_matricule(student_id), True))
     meta.append(("Programme", prog))
     campus_url = (frappe.conf.get("campus_student_portal_url") or "https://campus.lanem.bj").rstrip("/")
     html = render_candidate_email(

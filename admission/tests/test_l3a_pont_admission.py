@@ -183,7 +183,7 @@ class TestL3APontAllume(_Base):
         courriel.assert_called_once()
         envoi = courriel.call_args.kwargs
         self.assertEqual(envoi["subject"], "Votre inscription à LaNEM est confirmée")
-        self.assertIn(MAT, envoi["message"])
+        self.assertIn("E26 11 0042 4", envoi["message"])          # D-MATRICULE-04 : par groupes
         # Puis le badge student, dans la même tâche, après l'accusé (ADM-2).
         self.assertEqual(len(campus.badges), 1)
         self.assertIn(f"admission:add_student:{nom}", campus.badges[0]["payload"])
@@ -292,6 +292,16 @@ class TestL3ARepriseDuPont(TestCase):
         # D (None : pas de configuration, mode éteint) reste compté comme aujourd'hui.
         self.assertEqual(resultat, {"redriven": 2, "candidates": 4, "remaining": 2})
         alerte.assert_called_once_with(2)
+
+
+class TestL3AMatriculeAffiche(TestCase):
+    """D-MATRICULE-04 : le courriel affiche le matricule par groupes ; toute autre valeur telle quelle."""
+
+    def test_format_du_matricule(self):
+        from admission.api.notifications import format_matricule
+        self.assertEqual(format_matricule("E261100424"), "E26 11 0042 4")
+        for brut in ("E2611000429", "STU-0042", "EDU-STU-2026-00001", "", None):
+            self.assertEqual(format_matricule(brut), brut)
 
 
 class TestL3AEnrollCourriel(TestCase):
