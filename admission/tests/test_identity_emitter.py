@@ -50,6 +50,11 @@ class _EmitterTestBase(FrappeTestCase):
         p = patch.object(frappe.db, "commit")
         p.start()
         self.addCleanup(p.stop)
+        # L3-a (E3) : ces tests prouvent le mode ALLUMÉ de l'émetteur (geste de L3-b) ; le mode
+        # éteint, défaut, est prouvé par test_l3a_bascule.
+        allume = patch(f"{EM}.identity_emitter_enabled", return_value=True)
+        allume.start()
+        self.addCleanup(allume.stop)
 
 
 class TestOutcomes(_EmitterTestBase):

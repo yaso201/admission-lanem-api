@@ -65,11 +65,13 @@ class TestL3AEnqueueCommeLeWorker(FrappeTestCase):
 
     def test_assertion_identite(self):
         from admission.api.identity_emitter import enqueue_identity_assertion
-        self._verifier(enqueue_identity_assertion)
+        with patch("admission.api.identity_emitter.identity_emitter_enabled", return_value=True):
+            self._verifier(enqueue_identity_assertion)
 
     def test_badge_student(self):
         from admission.api.identity_emitter import enqueue_student_badge_assertion
-        self._verifier(enqueue_student_badge_assertion)
+        with patch("admission.api.identity_emitter.identity_emitter_enabled", return_value=True):
+            self._verifier(enqueue_student_badge_assertion)
 
     def test_reprise_horaire_cablee_alerte_quotidienne(self):
         """Le réessai est la reprise : horaire pour le pont et l'émetteur ; l'alerte reste quotidienne."""

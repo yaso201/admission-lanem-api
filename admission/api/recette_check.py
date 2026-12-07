@@ -116,13 +116,29 @@ def _check_fedapay_webhook():
 
 
 def _check_local_person():
-    """ADM-1 (DEC-AUTH-27) : la forge Person LOCALE `PERS-REC-*` a été RETIRÉE (retrait sec).
-    La résolution d'identité est désormais ASYNC POST-OTP (émetteur → registre campus).
-    Le flag `allow_local_person_resolution` est **inerte** (plus aucun code ne le lit pour
-    forger) ; s'il traîne encore en config, le signaler (WARN) pour nettoyage."""
+    """Garde-fou : la résolution Person LOCALE (recette sans campus) ne doit jamais
+    atteindre la prod — le pont INS exige le vrai campus.
+    L3-a (E3) : selon le réglage `identity_emitter_enabled`. Éteint (défaut) : la forge
+    `PERS-REC-` existe encore derrière `allow_local_person_resolution` → FAIL si posé, comme
+    aujourd'hui. Allumé (ADM-1, DEC-AUTH-27) : le dépôt ne résout plus rien, le drapeau est
+    inerte → WARN s'il traîne en config."""
+    from admission.api._config import identity_emitter_enabled
+    if identity_emitter_enabled():
+        if frappe.conf.get("allow_local_person_resolution"):
+            return WARN, "allow_local_person_resolution encore en config mais INERTE (émetteur allumé, ADM-1) — à supprimer de site_config"
+        return PASS, "résolution Person async post-OTP via l'émetteur (ADM-1)"
     if frappe.conf.get("allow_local_person_resolution"):
-        return WARN, "allow_local_person_resolution encore en config mais INERTE (forge PERS-REC- retirée, ADM-1) — à supprimer de site_config"
-    return PASS, "résolution Person async post-OTP via l'émetteur (forge locale retirée, ADM-1)"
+        return FAIL, "allow_local_person_resolution actif — Person LOCALE recette (PERS-REC-), à retirer + brancher le campus avant prod"
+    return PASS, "résolution Person déléguée au campus"
+
+
+def _check_identity_emitter_mode():
+    """L3-a (E3) : dit le mode du réglage de bascule, sans juger (le basculer est un geste de L3-b)."""
+    from admission.api._config import identity_emitter_enabled
+    if identity_emitter_enabled():
+        return PASS, ("allumé : dépôt sans appel au campus, identité affirmée après l'OTP, "
+                      "badge student à l'INS (ADM-1, ADM-2)")
+    return PASS, "éteint (défaut) : dépôt résolu au campus, aucune assertion d'identité ni de badge"
 
 
 def _check_expose_dev_otp():
@@ -313,6 +329,7 @@ CHECKS = [
     ("SEC-fedapay", "Clés marchand FedaPay (2)", _check_fedapay_keys),
     ("MODE-fedapay", "Mode FedaPay (mock interdit, sandbox toléré)", _check_fedapay_mode),
     ("MODE-local-person", "Résolution Person via campus (pas de locale)", _check_local_person),
+    ("MODE-identity-emitter", "Émetteur d'identité (identity_emitter_enabled)", _check_identity_emitter_mode),
     # ── URLs / transport (DAT-2 : https obligatoire hors developer_mode) ──
     ("URL-campus", "campus_base_url en https", _check_url(
         "campus_base_url", "résolution Person impossible (création de dossier bloquée)")),

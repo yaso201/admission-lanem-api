@@ -50,7 +50,7 @@ import frappe
 import requests
 from frappe.utils import now_datetime
 
-from admission.api._config import _get_campus_config, _pii_transport_allowed
+from admission.api._config import _get_campus_config, _pii_transport_allowed, identity_emitter_enabled
 from admission.api._log import log_event
 
 IDENTITY_ROUTE = "/api/method/portal_app.api.identity.inbound.receive_identity_event"
@@ -83,7 +83,11 @@ class IdentityReceiverError(Exception):
 def enqueue_identity_assertion(applicant_name):
     """POST-OTP, NON-BLOQUANT (DEC-27). Enfile l'assertion d'identité (un essai ; le redrive
     horaire reprend). Appelé aux 2 chemins `otp_verified=1` (verify_otp +
-    claim_recovered_dossier). Idempotent : `_send` no-op si déjà résolu / en revue."""
+    claim_recovered_dossier). Idempotent : `_send` no-op si déjà résolu / en revue.
+    L3-a (E3) : réglage `identity_emitter_enabled` éteint (défaut) → rien n'est émis ; le
+    dépôt a résolu la personne au campus, comme aujourd'hui."""
+    if not identity_emitter_enabled():
+        return
     frappe.enqueue(
         _send_identity_assertion,
         queue="default",
@@ -247,7 +251,10 @@ def enqueue_student_badge_assertion(applicant_name):
     """À l'INS (inscription définitive, frais payés — ruling ADM-2), NON-BLOQUANT.
     Enfile l'assertion du badge student natif (un essai). Idempotent : `_send` no-op si
     déjà affirmé ou identité non résolue. L'INS n'attend jamais le registre (campus DOWN
-    → assertion enfilée, reprise par le redrive horaire)."""
+    → assertion enfilée, reprise par le redrive horaire). L3-a (E3) : réglage éteint
+    (défaut) → aucun badge émis, l'INS se comporte comme aujourd'hui."""
+    if not identity_emitter_enabled():
+        return
     frappe.enqueue(
         _send_student_badge_assertion,
         queue="default",
@@ -391,7 +398,10 @@ def _error_detail(response):
 def redrive_identity_assertions():
     """Reprise horaire (patron redrive_bridge) : ré-enfile les dossiers OTP-vérifiés,
     NON résolus et NON en revue (config absente au moment de l'OTP, panne réseau
-    épuisée…). Idempotent (event_id) ; ne touche jamais un `review_queued`."""
+    épuisée…). Idempotent (event_id) ; ne touche jamais un `review_queued`. Réglage éteint
+    (L3-a, E3) : rien."""
+    if not identity_emitter_enabled():
+        return {"redriven": 0, "disabled": True}
     pending = frappe.get_all(
         "Admission Applicant",
         filters={"otp_verified": 1, "person_review_queued": 0,
@@ -409,7 +419,9 @@ def redrive_student_badge_assertions():
     """Reprise horaire du badge student : ré-enfile les INSCRITS (status=INS) dont
     l'identité est résolue (person_id posé) mais dont le badge n'est PAS encore affirmé
     (config absente à l'INS, panne réseau épuisée, ou identité résolue APRÈS l'INS).
-    Idempotent (event_id)."""
+    Idempotent (event_id). Réglage éteint (L3-a, E3) : rien."""
+    if not identity_emitter_enabled():
+        return {"redriven": 0, "disabled": True}
     pending = frappe.get_all(
         "Admission Applicant",
         filters={"status": "INS", "student_badge_asserted": 0, "person_id": ["is", "set"]},

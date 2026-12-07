@@ -13,6 +13,7 @@ from frappe.rate_limiter import rate_limit
 from frappe.utils import add_days, add_to_date, cint, get_datetime, getdate, now_datetime, validate_email_address
 
 from admission.api._config import _get_campus_config, _pii_transport_allowed  # HELPERS-DEDUP + DAT-2 garde transport
+from admission.api._config import identity_emitter_enabled  # L3-a (E3) : réglage de bascule
 from admission.api._log import log_event  # OBS-2 : log structuré + corrélation dossier_id
 
 
@@ -1521,11 +1522,19 @@ def create_dossier():
 	if identity_err:
 		return identity_err
 
-	# DEC-AUTH-27 / ADR-003 INV-3 : le dépôt N'APPELLE PLUS le registre au moment de la
-	# création (fin du SPOF — emela injoignable ne doit JAMAIS bloquer un candidat).
-	# L'Applicant naît avec la copie d'identité LOCALE (first/last/email/phone/dob) ;
-	# person_id reste NULL, résolu en ASYNC POST-OTP par identity_emitter (fin de la
-	# forge PERS-REC-*). Cf. recon b9c4ca9 (Q5), DEC-AUTH-27.
+	# L3-a (E3) : le réglage de bascule `identity_emitter_enabled` (absent = éteint).
+	# - Éteint (défaut, = la production d'aujourd'hui) : résolution SYNCHRONE au campus, ou
+	#   forge locale PERS-REC- sous `allow_local_person_resolution`, sinon 503 — inchangé.
+	# - Allumé (DEC-AUTH-27 / ADR-003 INV-3, geste de L3-b) : le dépôt N'APPELLE PAS le
+	#   registre (fin du SPOF — emela injoignable ne bloque jamais un candidat) ; l'Applicant
+	#   naît avec la copie d'identité LOCALE ; person_id reste NULL, résolu en ASYNC POST-OTP
+	#   par identity_emitter (fin de la forge PERS-REC-*). Cf. recon b9c4ca9 (Q5).
+	person_id = None
+	if not identity_emitter_enabled():
+		person_id = _resolve_person_from_campus(email, first_name, last_name, phone)
+		if not person_id:
+			return _error("PERSON_RESOLUTION_FAILED", "Impossible de résoudre l'identité Person auprès du campus. Réessayez.", 503)
+
 	token = _generate_token()
 	applicant = frappe.get_doc(
 		{
@@ -1541,6 +1550,7 @@ def create_dossier():
 			"programme_label": session.programme_label,
 			"level_code": level_code,
 			"session": session.name,
+			"person_id": person_id,
 			"dossier_token_hash": _hash(token),
 			"token_expires_at": add_days(now_datetime(), TOKEN_TTL_DAYS),
 			"idempotency_key": idempotency_key,
@@ -2695,8 +2705,61 @@ def declare_enrollment_payment_offline(
 	})
 
 
-# _resolve_person_from_campus + CAMPUS_ENSURE_PERSON_PATH RETIRÉS (ADM-1, DEC-AUTH-27).
-# RETRAIT SEC : la résolution person_id SYNCHRONE au dépôt (SPOF, viole ADR-003 INV-3)
-# ET la forge locale PERS-REC-* sont supprimées. La résolution d'identité est désormais
-# ASYNC POST-OTP via `admission/api/identity_emitter.py` (cible = récepteur §4 vivant
-# `receive_identity_event`, pas l'ancien endpoint mort `external.v1.person_api`).
+# L3-a (E3) : rebranché TEL QUEL derrière le réglage éteint (`identity_emitter_enabled`
+# absent = la production d'aujourd'hui). ADM-1 l'avait retiré à sec ; il ne sert plus qu'au
+# mode éteint. Allumé (L3-b), la résolution d'identité est ASYNC POST-OTP via
+# `admission/api/identity_emitter.py` (cible = récepteur §4 vivant `receive_identity_event`),
+# et ce chemin — l'endpoint `external.v1.person_api`, absent du campus — n'est plus appelé.
+CAMPUS_ENSURE_PERSON_PATH = "/api/method/portal_app.api.external.v1.person_api.ensure_person"
+
+
+def _resolve_person_from_campus(email, first_name, last_name, phone):
+	"""Call campus ensure_person endpoint to resolve or create a Person.
+
+	Returns PERS-NNNNN on success, None on failure.
+	Ref: DEC-226 option A — admission calls campus, not UF.
+	"""
+	config = _get_campus_config()
+	if not config:
+		# RECETTE/DEV uniquement (campus non encore branché) : identité Person LOCALE
+		# déterministe (même email → même id), pour dérouler le tunnel candidat sans le
+		# campus. GARDÉ par flag `allow_local_person_resolution` (OFF par défaut) et
+		# SIGNALÉ par le gate recette (MODE-local-person) → ne peut atteindre la prod
+		# silencieusement. Le pont INS exige toujours le vrai campus (id PERS-REC- distinct).
+		if frappe.conf.get("allow_local_person_resolution"):
+			import hashlib
+			local_id = "PERS-REC-" + hashlib.sha1((email or "").lower().encode()).hexdigest()[:10].upper()
+			log_event("person_resolve", "local_recette", person_id=local_id, level="warning")
+			return local_id
+		log_event("person_resolve", "skipped_no_config", level="error")
+		return None
+
+	if not _pii_transport_allowed(config["url"], context="ensure_person→campus"):
+		return None
+
+	payload = {
+		"email": email,
+		"first_name": first_name,
+		"last_name": last_name or "",
+		"phone": phone or "",
+	}
+
+	try:
+		resp = requests.post(
+			config["url"].rstrip("/") + CAMPUS_ENSURE_PERSON_PATH,
+			json=payload,
+			headers={"Content-Type": "application/json", "X-API-Key": config["token"]},
+			timeout=15,
+		)
+		resp.raise_for_status()
+		result = resp.json()
+		data = result.get("data") or result.get("message", {}).get("data") or {}
+		person_id = data.get("person_id")
+		if person_id:
+			log_event("person_resolve", "success", person_id=person_id)
+			return person_id
+		log_event("person_resolve", "no_person_id", level="error")
+		return None
+	except requests.RequestException as exc:
+		log_event("person_resolve", "failed", error=str(exc), level="error")
+		return None
