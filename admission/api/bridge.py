@@ -4,10 +4,14 @@ At INS transition, admission sends the FULL financial context to:
 1. Campus/education (pont): triggers Student Applicant INS → cascade → Student Fee
 2. UF (double-check): same context for reconciliation
 
-Both are non-blocking (enqueued + retry=3 ; les échecs sont tracés en Error Log natif).
+Both are non-blocking (enqueued, un seul essai par tâche ; les échecs sont tracés en Error Log natif).
+L3-a (D-ADM-ENQUEUE-RETRY-01) : `frappe.enqueue` n'a pas de paramètre `retry` ; passé, il arrivait
+à la tâche, que le worker tuait en TypeError avant tout marquage. Le réessai est désormais porté
+par le dossier (bridge_attempts, bridge_last_error) et par la reprise planifiée : chaque heure
+sans alerte, chaque jour avec l'alerte System Manager sur reliquat.
 LOT P4 (AUDIT-MANAGEMENT-BACK #1) : le pont est désormais MARQUÉ sur le dossier
-(bridge_notified / bridge_notified_at / bridge_last_error) et RE-DRIVÉ quotidiennement
-(redrive_bridge_notifications, hooks daily) avec alerte System Manager sur reliquat —
+(bridge_notified / bridge_notified_at / bridge_last_error) et RE-DRIVÉ
+(redrive_bridge_notifications) avec alerte System Manager sur reliquat —
 un INS raté n'est plus un silence. Les notifications de PAIEMENT→UF gardent leur propre
 re-drive (notify_uf.redrive_uf_notifications).
 
@@ -49,8 +53,8 @@ UF_RECONCILIATION_SUCCESS_STATUSES = {"reconciled", "stored_pending"}
 class BridgeRejected(Exception):
     """Le récepteur a répondu HTTP 200 mais avec un statut métier d'échec.
 
-    Levée pour déclencher le retry de l'enqueue (retry=3) puis l'Error Log natif (OBS-1) —
-    exactement comme un échec HTTP."""
+    Levée pour marquer la tâche en échec (Error Log natif, OBS-1) — exactement comme un échec
+    HTTP ; le dossier garde l'erreur et la reprise planifiée le renvoie."""
 
 
 def _business_status(result):
@@ -62,7 +66,7 @@ def _business_status(result):
 
 
 def _check_business_status(result, success_statuses, *, step, dossier_id):
-    """ADM-DEBT-58 : statut métier hors succès → log failed + raise (retry → Error Log)."""
+    """ADM-DEBT-58 : statut métier hors succès → log failed + raise (Error Log, reprise planifiée)."""
     status = _business_status(result)
     if status in success_statuses:
         return status
@@ -114,26 +118,31 @@ def _build_financial_context(applicant):
 def enqueue_bridge_notification(applicant_name):
     """Enqueue the pont POST to campus (non-blocking).
 
-    Called from admission_applicant.py on INS transition.
+    Called from admission_applicant.py on INS transition. Un seul essai : le réessai est
+    porté par le dossier et la reprise planifiée (L3-a, D-ADM-ENQUEUE-RETRY-01).
     """
     frappe.enqueue(
         _send_bridge_notification,
         queue="default",
         applicant_name=applicant_name,
         is_async=True,
-        retry=3,
     )
 
 
 def _mark_bridge(applicant_name, *, ok, error=None):
     """LOT P4 — marque l'état d'émission du pont sur le dossier (update_modified=False :
-    les fenêtres de rétention reposent sur modified). Trace lisible par le redrive et le staff."""
+    les fenêtres de rétention reposent sur modified). Trace lisible par le redrive et le staff.
+    L3-a : chaque marquage suit un envoi réel au campus ; il compte l'essai (bridge_attempts)."""
     from frappe.utils import now_datetime
     values = {"bridge_notified": 1 if ok else 0,
               "bridge_last_error": (str(error)[:500] if error else None)}
     if ok:
         values["bridge_notified_at"] = now_datetime()
     frappe.db.set_value("Admission Applicant", applicant_name, values, update_modified=False)
+    frappe.db.sql(
+        "UPDATE `tabAdmission Applicant` SET bridge_attempts = COALESCE(bridge_attempts, 0) + 1 WHERE name = %s",
+        (applicant_name,),
+    )
 
 
 def _send_bridge_notification(applicant_name):
@@ -141,8 +150,8 @@ def _send_bridge_notification(applicant_name):
 
     LOT P5 — idempotence d'émission : déjà acquitté (bridge_notified=1) → skip (un rejeu
     manuel/redrive ne double-POSTe pas ; le récepteur reste idempotent par person_id en
-    défense en profondeur). Échec → marquage bridge_last_error puis raise (retry enqueue,
-    puis redrive quotidien P4)."""
+    défense en profondeur). Échec → marquage bridge_last_error puis raise (Error Log ; la
+    reprise planifiée renvoie le dossier)."""
     applicant = frappe.get_doc("Admission Applicant", applicant_name)
     if getattr(applicant, "bridge_notified", 0):
         log_event("bridge_inscription", "skipped_already_notified", dossier_id=applicant_name)
@@ -166,7 +175,7 @@ def _send_bridge_notification(applicant_name):
         )
         resp.raise_for_status()
         result = resp.json()
-        # ADM-DEBT-58 : not_found/error dans le corps = ÉCHEC (raise → retry → Error Log)
+        # ADM-DEBT-58 : not_found/error dans le corps = ÉCHEC (raise → Error Log ; reprise planifiée)
         try:
             status = _check_business_status(
                 result, BRIDGE_SUCCESS_STATUSES, step="bridge_inscription", dossier_id=applicant_name
@@ -190,14 +199,14 @@ def _send_bridge_notification(applicant_name):
 def enqueue_double_check(applicant_name):
     """Enqueue the double-check POST to UF (non-blocking).
 
-    Called from admission_applicant.py on INS transition.
+    Called from admission_applicant.py on INS transition. Un seul essai (L3-a,
+    D-ADM-ENQUEUE-RETRY-01 : `retry` n'est pas un paramètre de `frappe.enqueue`).
     """
     frappe.enqueue(
         _send_double_check,
         queue="default",
         applicant_name=applicant_name,
         is_async=True,
-        retry=3,
     )
 
 
@@ -243,16 +252,22 @@ def _uf_auth_headers(config):
     return headers
 
 
-# ── LOT P4 : redrive quotidien du pont INS (hooks.py daily) ────────────────────
+# ── LOT P4 : redrive du pont INS (hooks.py : chaque heure, et chaque jour avec l'alerte) ──
 
 
-def redrive_bridge_notifications():
+def redrive_bridge_notifications_hourly():
+    """L3-a (D-ADM-ENQUEUE-RETRY-01) : la reprise horaire, sans alerte. L'alerte System
+    Manager reste quotidienne (redrive_bridge_notifications), pour ne pas écrire chaque heure."""
+    return redrive_bridge_notifications(alert=False)
+
+
+def redrive_bridge_notifications(alert=True):
     """Rattrape les dossiers INS jamais acquittés par le campus (bridge_notified=0).
 
     Miroir de notify_uf.redrive_uf_notifications : renvoi SYNCHRONE (pas de re-enqueue —
     on veut le résultat), idempotent (skip si acquitté entre-temps), alerte System
-    Manager s'il reste des dossiers non répliqués après le passage. Non-bloquant par
-    dossier : un échec n'arrête pas la file.
+    Manager s'il reste des dossiers non répliqués après le passage (si `alert`). Non-bloquant
+    par dossier : un échec n'arrête pas la file.
     """
     names = frappe.get_all(
         "Admission Applicant",
@@ -269,7 +284,7 @@ def redrive_bridge_notifications():
                 f"Bridge redrive failed for {name}: {frappe.get_traceback()}"
             )
     remaining = len(names) - redriven
-    if remaining > 0:
+    if remaining > 0 and alert:
         _alert_unbridged_inscriptions(remaining)
     frappe.logger("bridge").info(
         f"Bridge redrive: {redriven}/{len(names)} re-sent, {remaining} still pending."
@@ -288,7 +303,7 @@ def _alert_unbridged_inscriptions(count):
                 subject=f"[Admission] {count} inscription(s) non repliquee(s) au campus",
                 message=(
                     f"{count} dossier(s) INS n'ont pas pu etre transmis au campus apres "
-                    f"re-drive quotidien (etudiant NON cree). Voir bridge_last_error sur "
+                    f"re-drive (etudiant NON cree). Voir bridge_last_error et bridge_attempts sur "
                     f"les dossiers et l'Error Log (bridge_inscription failed)."
                 ),
             )

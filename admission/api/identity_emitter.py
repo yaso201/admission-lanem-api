@@ -15,8 +15,10 @@ Deux assertions distinctes, même transport outbox :
      l'assertion est enfilée, l'INS n'attend jamais le registre.
 
 Transport = instance parallèle du patron outbox F-ADM-INS-01 (`bridge.py`) :
-`frappe.enqueue(retry=3)` + flags sur l'Applicant (`person_resolved`/
-`person_review_queued`/`identity_last_error`) + redrive quotidien. Enveloppe §4 +
+`frappe.enqueue` (un essai) + flags sur l'Applicant (`person_resolved`/
+`person_review_queued`/`identity_last_error`) + redrive horaire. L3-a
+(D-ADM-ENQUEUE-RETRY-01) : `retry=3` n'est pas un paramètre d'`enqueue` ; passé à la
+tâche, il la tuait en TypeError dans le worker. Le réessai est porté par le redrive. Enveloppe §4 +
 POST X-API-Key : patron RH-01 (`benin_hr/api/identity_emitter.py`), cible whitelistée
 `receive_identity_event`.
 
@@ -34,7 +36,7 @@ Outcomes :
   - `review_queued` → TERMINAL EN ATTENTE (email collisionnant une Person d'un autre
     domaine → revue humaine campus). person_id reste NULL, la copie locale suffit
     (INV-3), signalé (`D-ADM-REVIEW-01`), **jamais rejoué** ;
-  - 4xx récepteur → permanent, fail-fast (pas de retry) ; 5xx/réseau → retry (enqueue).
+  - 4xx récepteur → permanent, fail-fast (pas de reprise) ; 5xx/réseau → reprise (redrive).
 
 Ref : CONTRAT-AUTH-O2-v1.1 §4/§6 ; DEC-AUTH-26/27 ; DEC-322 (DOB) ; DEC-323 ; recon b9c4ca9.
 """
@@ -79,15 +81,14 @@ class IdentityReceiverError(Exception):
 
 
 def enqueue_identity_assertion(applicant_name):
-    """POST-OTP, NON-BLOQUANT (DEC-27). Enfile l'assertion d'identité (retry=3).
-    Appelé aux 2 chemins `otp_verified=1` (verify_otp + claim_recovered_dossier).
-    Idempotent : `_send` no-op si déjà résolu / en revue."""
+    """POST-OTP, NON-BLOQUANT (DEC-27). Enfile l'assertion d'identité (un essai ; le redrive
+    horaire reprend). Appelé aux 2 chemins `otp_verified=1` (verify_otp +
+    claim_recovered_dossier). Idempotent : `_send` no-op si déjà résolu / en revue."""
     frappe.enqueue(
         _send_identity_assertion,
         queue="default",
         applicant_name=applicant_name,
         is_async=True,
-        retry=3,
     )
 
 
@@ -158,7 +159,7 @@ def _send_identity_assertion(applicant_name):
     config = _get_campus_config()
     if not config:
         # Registre non branché (dev/recette) : dépôt déjà abouti, assertion différée.
-        # Pas un échec, pas de retry-storm — le redrive quotidien reprendra.
+        # Pas un échec, pas de retry-storm — le redrive horaire reprendra.
         log_event("identity_assert", "deferred_no_config", dossier_id=applicant_name, level="warning")
         return {"status": "deferred_configuration", "applicant": applicant_name}
 
@@ -177,7 +178,7 @@ def _send_identity_assertion(applicant_name):
                   error=str(exc), level="error", alert_type="identity_assert")
         return {"status": "receiver_error", "applicant": applicant_name}
     except requests.RequestException as exc:
-        # Réseau / 5xx = TRANSITOIRE → marque + raise (enqueue retry, puis redrive).
+        # Réseau / 5xx = TRANSITOIRE → marque + raise (Error Log, puis redrive horaire).
         _mark_identity_error(applicant_name, f"réseau: {exc}")
         log_event("identity_assert", "failed", dossier_id=applicant_name,
                   error=str(exc), level="error", alert_type="identity_assert")
@@ -244,15 +245,14 @@ def _mark_identity_error(applicant_name, error):
 
 def enqueue_student_badge_assertion(applicant_name):
     """À l'INS (inscription définitive, frais payés — ruling ADM-2), NON-BLOQUANT.
-    Enfile l'assertion du badge student natif (retry=3). Idempotent : `_send` no-op si
+    Enfile l'assertion du badge student natif (un essai). Idempotent : `_send` no-op si
     déjà affirmé ou identité non résolue. L'INS n'attend jamais le registre (campus DOWN
-    → assertion enfilée, reprise par le redrive)."""
+    → assertion enfilée, reprise par le redrive horaire)."""
     frappe.enqueue(
         _send_student_badge_assertion,
         queue="default",
         applicant_name=applicant_name,
         is_async=True,
-        retry=3,
     )
 
 
@@ -311,7 +311,7 @@ def _send_student_badge_assertion(applicant_name):
                   error=str(exc), level="error", alert_type="student_badge")
         return {"status": "receiver_error", "applicant": applicant_name}
     except requests.RequestException as exc:
-        # Réseau / 5xx = TRANSITOIRE → marque + raise (enqueue retry, puis redrive).
+        # Réseau / 5xx = TRANSITOIRE → marque + raise (Error Log, puis redrive horaire).
         _mark_student_badge_error(applicant_name, f"réseau: {exc}")
         log_event("student_badge", "failed", dossier_id=applicant_name,
                   error=str(exc), level="error", alert_type="student_badge")
@@ -343,7 +343,7 @@ def _mark_student_badge_error(applicant_name, error):
 
 
 # ---------------------------------------------------------------------------
-# Transport (X-API-Key, patron RH-01) — un seul POST ; le retry est porté par enqueue
+# Transport (X-API-Key, patron RH-01) — un seul POST ; la reprise est portée par le redrive
 # ---------------------------------------------------------------------------
 
 
@@ -351,7 +351,7 @@ def _post_identity_event(envelope, config):
     """POST l'enveloppe §4 sous le jeton de service scopé `admission` (X-API-Key —
     JAMAIS `Authorization: Token`, qui collisionne l'auth native Frappe, V-RH01-02).
     Un seul essai : 4xx → IdentityReceiverError (permanent) ; 5xx/réseau → RequestException
-    (transitoire, le retry est porté par `frappe.enqueue(retry=3)` + redrive)."""
+    (transitoire, la reprise est portée par le redrive horaire)."""
     url = config["url"].rstrip("/") + IDENTITY_ROUTE
     headers = {"X-API-Key": config["token"], "Content-Type": "application/json"}
     body = {"payload": json.dumps(envelope, ensure_ascii=False)}
@@ -359,7 +359,7 @@ def _post_identity_event(envelope, config):
     resp = requests.post(url, json=body, headers=headers, timeout=15)
     if 400 <= resp.status_code < 500:
         raise IdentityReceiverError(f"{resp.status_code}: {_error_detail(resp)}", resp.status_code)
-    resp.raise_for_status()  # 5xx → HTTPError (RequestException) → retry
+    resp.raise_for_status()  # 5xx → HTTPError (RequestException) → redrive
 
     data = resp.json()
     if isinstance(data, dict) and data.get("exc"):
@@ -384,12 +384,12 @@ def _error_detail(response):
 
 
 # ---------------------------------------------------------------------------
-# Redrive quotidien (reprend les assertions non résolues, hors revue)
+# Redrive horaire (reprend les assertions non résolues, hors revue ; L3-a)
 # ---------------------------------------------------------------------------
 
 
 def redrive_identity_assertions():
-    """Reprise quotidienne (patron redrive_bridge) : ré-enfile les dossiers OTP-vérifiés,
+    """Reprise horaire (patron redrive_bridge) : ré-enfile les dossiers OTP-vérifiés,
     NON résolus et NON en revue (config absente au moment de l'OTP, panne réseau
     épuisée…). Idempotent (event_id) ; ne touche jamais un `review_queued`."""
     pending = frappe.get_all(
@@ -406,7 +406,7 @@ def redrive_identity_assertions():
 
 
 def redrive_student_badge_assertions():
-    """Reprise quotidienne du badge student : ré-enfile les INSCRITS (status=INS) dont
+    """Reprise horaire du badge student : ré-enfile les INSCRITS (status=INS) dont
     l'identité est résolue (person_id posé) mais dont le badge n'est PAS encore affirmé
     (config absente à l'INS, panne réseau épuisée, ou identité résolue APRÈS l'INS).
     Idempotent (event_id)."""

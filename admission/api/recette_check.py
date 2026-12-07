@@ -29,9 +29,7 @@ SCHEDULER_JOBS = (  # hooks.py scheduler_events.daily — garde anti-dérive
     "admission.api.public.expire_stale_online_pending",
     "admission.api.notifications.remind_dormant_sop_dossiers",
     "admission.api.retention.notify_expiring_drafts",
-    "admission.api.bridge.redrive_bridge_notifications",  # LOT P4
-    "admission.api.identity_emitter.redrive_identity_assertions",  # ADM-1 (DEC-AUTH-27)
-    "admission.api.identity_emitter.redrive_student_badge_assertions",  # ADM-2 (DEC-273/DEC-AUTH-26)
+    "admission.api.bridge.redrive_bridge_notifications",  # LOT P4 (avec l'alerte quotidienne)
     "admission.api.alerting.send_daily_digest",  # OBS-2 : digest opérationnel quotidien
     # TEST-HYGIENE (D-SCHEDULER-DRIFT) : 2 jobs qui TOURNAIENT déjà mais absents de la liste —
     # le gate anti-drift était aveugle sur eux (il ne vérifiait que 10/12).
@@ -40,6 +38,11 @@ SCHEDULER_JOBS = (  # hooks.py scheduler_events.daily — garde anti-dérive
     # SESSIONS-AUTO-FERMETURE : fermeture quotidienne des sessions échues.
     "admission.api.sessions.close_expired_sessions",
     "admission.api.calendar_reminders.send_calendar_reminders",   # CAL-AMEL (DEC-O)
+)
+SCHEDULER_JOBS_HOURLY = (  # hooks.py scheduler_events.hourly — L3-a (D-ADM-ENQUEUE-RETRY-01)
+    "admission.api.bridge.redrive_bridge_notifications_hourly",
+    "admission.api.identity_emitter.redrive_identity_assertions",  # ADM-1 (DEC-AUTH-27)
+    "admission.api.identity_emitter.redrive_student_badge_assertions",  # ADM-2 (DEC-273/DEC-AUTH-26)
 )
 
 
@@ -254,10 +257,13 @@ def _check_scheduler():
         return FAIL, "scheduler désactivé — relances SOP/préavis purge/rétention/syncs ne tourneront pas"
     hooks = frappe.get_hooks("scheduler_events") or {}
     daily = hooks.get("daily") or []
+    hourly = hooks.get("hourly") or []
     missing = [j for j in SCHEDULER_JOBS if j not in daily]
+    missing += [j for j in SCHEDULER_JOBS_HOURLY if j not in hourly]
     if missing:
-        return FAIL, f"jobs daily attendus absents des hooks : {missing}"
-    return PASS, f"actif, {len(SCHEDULER_JOBS)} jobs daily câblés"
+        return FAIL, f"jobs attendus absents des hooks : {missing}"
+    return PASS, (f"actif, {len(SCHEDULER_JOBS)} jobs daily et {len(SCHEDULER_JOBS_HOURLY)} "
+                  f"jobs hourly câblés")
 
 
 def _check_bridge_reachable():

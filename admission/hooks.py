@@ -183,16 +183,23 @@ scheduler_events = {
 		"admission.api.retention.notify_expiring_drafts",
 		# RAPPELS-J4J6 : rappels candidat J+4 et J+6 après le récap pièces (si non re-soumis).
 		"admission.api.notifications.send_pieces_reminders",
-		# LOT P4 : rattrapage du pont INS (un étudiant non créé côté campus n'est plus un silence).
+		# LOT P4 : rattrapage du pont INS (un étudiant non créé côté campus n'est plus un silence),
+		# avec l'alerte System Manager sur reliquat (une fois par jour).
 		"admission.api.bridge.redrive_bridge_notifications",
+		# OBS-2 : bilan opérationnel quotidien (compteurs _ops_counters → mail + copie Telegram).
+		"admission.api.alerting.send_daily_digest",
+	],
+	# L3-a (D-ADM-ENQUEUE-RETRY-01) : `frappe.enqueue(retry=3)` ne réessayait pas (il tuait la
+	# tâche) ; le réessai est la reprise, désormais horaire. Garde : recette_check.SCHEDULER_JOBS_HOURLY.
+	"hourly": [
+		# Le pont INS, sans alerte (l'alerte reste quotidienne, ci-dessus).
+		"admission.api.bridge.redrive_bridge_notifications_hourly",
 		# ADM-1 (DEC-AUTH-27) : rattrapage de l'assertion d'identité (person_id non résolu au
-		# moment de l'OTP — config absente, panne réseau épuisée) ; jamais un `review_queued`.
+		# moment de l'OTP — config absente, panne réseau) ; jamais un `review_queued`.
 		"admission.api.identity_emitter.redrive_identity_assertions",
 		# ADM-2 (DEC-273 / DEC-AUTH-26) : rattrapage du badge student natif (INS + person_id
 		# résolu mais badge non affirmé — campus DOWN à l'INS, identité résolue après l'INS).
 		"admission.api.identity_emitter.redrive_student_badge_assertions",
-		# OBS-2 : bilan opérationnel quotidien (compteurs _ops_counters → mail + copie Telegram).
-		"admission.api.alerting.send_daily_digest",
 	],
 }
 

@@ -55,6 +55,7 @@
   "bridge_notified",
   "bridge_notified_at",
   "bridge_last_error",
+  "bridge_attempts",
   "person_resolved",
   "person_resolved_at",
   "person_review_queued",
@@ -389,6 +390,15 @@
    "fieldtype": "Small Text",
    "hidden": 1,
    "label": "Bridge Last Error",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "description": "L3-a : nombre d'envois du pont au campus (premier envoi et reprises).",
+   "fieldname": "bridge_attempts",
+   "fieldtype": "Int",
+   "hidden": 1,
+   "label": "Bridge Attempts",
    "read_only": 1
   },
   {
