@@ -8,11 +8,13 @@ POST-OTP** — jamais synchrone au dépôt.
 
 Deux assertions distinctes, même transport outbox :
   1. **ensure_person** (POST-OTP) → résout le `person_id` réel (ADM-1) ;
-  2. **add student** (À L'INS — inscription définitive, frais payés ; ruling ADM-2) →
-     matérialise le badge student **natif campus** (source=campus, is_copy=0 via
-     l'exception typée DEC-AUTH-26). Un admis non-inscrit (ACC) n'a PAS de badge, donc
-     PAS d'accès. L'inscription (staff.enroll ACC→INS) **aboutit même campus DOWN** :
-     l'assertion est enfilée, l'INS n'attend jamais le registre.
+  2. **add student** (APRÈS L'ACCUSÉ DU PONT — inscription définitive, frais payés, étudiant
+     créé au campus ; ruling ADM-2, L3-a plan §2.3) → matérialise le badge student **natif
+     campus** (source=campus, is_copy=0 via l'exception typée DEC-AUTH-26). Un admis
+     non-inscrit (ACC) n'a PAS de badge, donc PAS d'accès. L'inscription (staff.enroll
+     ACC→INS) **aboutit même campus DOWN** : le pont part en tâche, et le badge le suit dans
+     la même tâche, à l'accusé qui porte le matricule (`bridge._apres_accuse`) ; sans
+     matricule au dossier, aucun badge ne part.
 
 Transport = instance parallèle du patron outbox F-ADM-INS-01 (`bridge.py`) :
 `frappe.enqueue` (un essai) + flags sur l'Applicant (`person_resolved`/
@@ -248,11 +250,11 @@ def _mark_identity_error(applicant_name, error):
 
 
 def enqueue_student_badge_assertion(applicant_name):
-    """À l'INS (inscription définitive, frais payés — ruling ADM-2), NON-BLOQUANT.
-    Enfile l'assertion du badge student natif (un essai). Idempotent : `_send` no-op si
-    déjà affirmé ou identité non résolue. L'INS n'attend jamais le registre (campus DOWN
-    → assertion enfilée, reprise par le redrive horaire). L3-a (E3) : réglage éteint
-    (défaut) → aucun badge émis, l'INS se comporte comme aujourd'hui."""
+    """Reprise du badge student natif (ruling ADM-2), NON-BLOQUANT : enfile l'assertion (un
+    essai). Le premier envoi suit l'accusé du pont, dans sa tâche (L3-a) ; seule la reprise
+    horaire passe par ici. Idempotent : `_send` no-op si déjà affirmé, identité non résolue
+    ou matricule absent. L3-a (E3) : réglage éteint (défaut) → aucun badge émis, l'INS se
+    comporte comme aujourd'hui."""
     if not identity_emitter_enabled():
         return
     frappe.enqueue(
@@ -301,6 +303,13 @@ def _send_student_badge_assertion(applicant_name):
         log_event("student_badge", "no_person_id", dossier_id=applicant_name,
                   level="warning", alert_type="student_badge")
         return {"status": "no_person_id", "applicant": applicant_name}
+
+    # L3-a (plan §2.3) : le badge suit l'accusé du pont. Sans matricule au dossier, l'étudiant
+    # n'existe pas (encore) au campus : un badge `student` sans étudiant ouvrirait un accès
+    # sans inscription. Pas d'envoi ; l'accusé du pont le déclenchera.
+    if not getattr(applicant, "student_matricule", None):
+        log_event("student_badge", "waiting_matricule", dossier_id=applicant_name)
+        return {"status": "waiting_matricule", "applicant": applicant_name}
 
     config = _get_campus_config()
     if not config:
@@ -417,14 +426,15 @@ def redrive_identity_assertions():
 
 def redrive_student_badge_assertions():
     """Reprise horaire du badge student : ré-enfile les INSCRITS (status=INS) dont
-    l'identité est résolue (person_id posé) mais dont le badge n'est PAS encore affirmé
-    (config absente à l'INS, panne réseau épuisée, ou identité résolue APRÈS l'INS).
+    l'identité est résolue (person_id posé) et **le matricule reçu** (accusé du pont, L3-a),
+    mais dont le badge n'est PAS encore affirmé (panne réseau ou récepteur à l'accusé).
     Idempotent (event_id). Réglage éteint (L3-a, E3) : rien."""
     if not identity_emitter_enabled():
         return {"redriven": 0, "disabled": True}
     pending = frappe.get_all(
         "Admission Applicant",
-        filters={"status": "INS", "student_badge_asserted": 0, "person_id": ["is", "set"]},
+        filters={"status": "INS", "student_badge_asserted": 0, "person_id": ["is", "set"],
+                 "student_matricule": ["is", "set"]},
         pluck="name",
     )
     for name in pending:

@@ -14,6 +14,7 @@ import unicodedata
 import frappe
 from frappe.utils import now_datetime, add_days, getdate, nowdate
 
+from admission.api._config import identity_emitter_enabled  # L3-a (E3) : courriel à l'INS ou à l'accusé
 from admission.api._log import log_event
 from admission.api.public import (
     _apply_exclusivity_local,
@@ -1452,10 +1453,15 @@ def enroll(dossier_id=None):
 
     Pré-vérifie les gates (frais 2 payé + consentement DATA_TRANSFER) pour un retour API
     propre, puis passe par save() (le contrôleur) : les gates sont re-vérifiées dans validate
-    (defense in depth) et on_update déclenche le pont campus + double-check UF (enqueue
-    retry=3). IRRÉVERSIBLE en aval (création Student/User/Fee côté campus) — l'idempotence
-    est portée par les 5 étages de clés (person_id SA, job_id+IntegrationLog cascade,
-    C5 Student, IntegrationLog fee sync, StudentFee UF + C5).
+    (defense in depth) et on_update déclenche le pont campus + double-check UF (un essai en
+    file, puis la reprise horaire : L3-a, D-ADM-ENQUEUE-RETRY-01). IRRÉVERSIBLE en aval
+    (création Student/User/Fee côté campus) — l'idempotence est portée par le dossier au
+    campus (`custom_admission_dossier`, L3-a), puis job_id+IntegrationLog cascade, C5
+    Student, IntegrationLog fee sync, StudentFee UF + C5.
+
+    Le courriel de félicitations : réglage `identity_emitter_enabled` éteint (défaut), il part
+    ici, sans numéro ; allumé, il part à l'accusé du pont, avec le matricule (L3-a, Q-M-5 :
+    `bridge._accuser`), même plus tard si le campus était coupé.
     """
     frappe.only_for(DIR_UP)
     if not dossier_id or not frappe.db.exists("Admission Applicant", dossier_id):
@@ -1478,8 +1484,10 @@ def enroll(dossier_id=None):
     applicant.status = "INS"
     applicant.save(ignore_permissions=True)  # gates re-vérifiées + on_update → pont/double-check
     # LOT M (M4) : mail « inscription confirmée » (jalon final du parcours candidat).
-    # student_id inconnu ici (créé en asynchrone côté campus) — param optionnel.
-    send_enrolled(applicant)
+    # Éteint : student_id inconnu ici (créé en asynchrone côté campus). Allumé (L3-a) : le
+    # pont l'enverra avec le matricule, à l'accusé.
+    if not identity_emitter_enabled():
+        send_enrolled(applicant)
     log_event("enroll", "success", dossier_id=applicant.name)
     return _ok({"dossier_id": applicant.name, "status": "INS"})
 

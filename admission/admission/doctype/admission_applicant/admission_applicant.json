@@ -56,6 +56,7 @@
   "bridge_notified_at",
   "bridge_last_error",
   "bridge_attempts",
+  "student_matricule",
   "person_resolved",
   "person_resolved_at",
   "person_review_queued",
@@ -400,6 +401,15 @@
    "hidden": 1,
    "label": "Bridge Attempts",
    "read_only": 1
+  },
+  {
+   "description": "L3-a : le matricule que le campus renvoie à l'accusé du pont (le nom du Student). Vide : matricule en attente.",
+   "fieldname": "student_matricule",
+   "fieldtype": "Data",
+   "label": "Matricule étudiant (campus)",
+   "no_copy": 1,
+   "read_only": 1,
+   "search_index": 1
   },
   {
    "default": "0",

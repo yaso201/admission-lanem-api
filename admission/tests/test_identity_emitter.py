@@ -37,6 +37,7 @@ def _make_applicant(email="cand@x.bj", **kw):
         "date_of_birth": kw.get("date_of_birth", "2005-01-01"),
         "person_id": kw.get("person_id"),
         "person_resolved": kw.get("person_resolved", 0),
+        "student_matricule": kw.get("student_matricule"),
     })
     doc.insert(ignore_permissions=True, ignore_mandatory=True)
     return doc
@@ -224,11 +225,20 @@ class TestStudentBadgeEnvelope(_EmitterTestBase):
         self.assertNotIn("LEAKNAME", blob)
 
 
+# L3-a : un matricule fictif (exemple de clé de Luhn du mandat) ; le badge suit l'accusé du pont.
+MAT = "E261100424"
+
+
+def _inscrit(**kw):
+    """Un dossier dont le pont a reçu le matricule : le badge peut partir (L3-a, plan §2.3)."""
+    return _make_applicant(person_id="PERS-00042", student_matricule=MAT, **kw)
+
+
 class TestStudentBadgeSend(_EmitterTestBase):
     @patch(f"{EM}._get_campus_config", return_value=CFG)
     @patch(f"{EM}.requests.post")
     def test_success_marks_asserted(self, mock_post, _cfg):
-        app = _make_applicant(person_id="PERS-00042")
+        app = _inscrit()
         mock_post.return_value = _badge_resp(is_copy=0)
         res = em._send_student_badge_assertion(app.name)
         self.assertEqual(res["status"], "asserted")
@@ -246,8 +256,19 @@ class TestStudentBadgeSend(_EmitterTestBase):
 
     @patch(f"{EM}._get_campus_config", return_value=CFG)
     @patch(f"{EM}.requests.post")
-    def test_already_asserted_is_noop(self, mock_post, _cfg):
+    def test_no_matricule_skips_no_post(self, mock_post, _cfg):
+        """L3-a : identité résolue mais pas de matricule (le pont n'a pas encore son accusé) →
+        aucun badge : un badge student sans étudiant au campus ouvrirait un accès."""
         app = _make_applicant(person_id="PERS-00042")
+        res = em._send_student_badge_assertion(app.name)
+        self.assertEqual(res["status"], "waiting_matricule")
+        mock_post.assert_not_called()
+        self.assertEqual(frappe.db.get_value("Admission Applicant", app.name, "student_badge_asserted"), 0)
+
+    @patch(f"{EM}._get_campus_config", return_value=CFG)
+    @patch(f"{EM}.requests.post")
+    def test_already_asserted_is_noop(self, mock_post, _cfg):
+        app = _inscrit()
         frappe.db.set_value("Admission Applicant", app.name, "student_badge_asserted", 1)
         res = em._send_student_badge_assertion(app.name)
         self.assertEqual(res["status"], "already_asserted")
@@ -255,14 +276,14 @@ class TestStudentBadgeSend(_EmitterTestBase):
 
     @patch(f"{EM}._get_campus_config", return_value=None)
     def test_deferred_when_no_config(self, _cfg):
-        app = _make_applicant(person_id="PERS-00042")
+        app = _inscrit()
         res = em._send_student_badge_assertion(app.name)
         self.assertEqual(res["status"], "deferred_configuration")  # redrive reprendra
 
     @patch(f"{EM}._get_campus_config", return_value=CFG)
     @patch(f"{EM}.requests.post")
     def test_4xx_permanent_no_raise(self, mock_post, _cfg):
-        app = _make_applicant(person_id="PERS-00042")
+        app = _inscrit()
         mock_post.return_value = _resp({"error": "scope refusé", "status_code": 403}, status=403)
         res = em._send_student_badge_assertion(app.name)  # ne DOIT PAS raise
         self.assertEqual(res["status"], "receiver_error")
@@ -272,7 +293,7 @@ class TestStudentBadgeSend(_EmitterTestBase):
     @patch(f"{EM}.requests.post")
     def test_network_error_raises_for_retry(self, mock_post, _cfg):
         import requests as real_requests
-        app = _make_applicant(person_id="PERS-00042")
+        app = _inscrit()
         mock_post.side_effect = real_requests.ConnectionError("refused")
         with self.assertRaises(real_requests.RequestException):  # → enqueue retry
             em._send_student_badge_assertion(app.name)
@@ -282,7 +303,7 @@ class TestStudentBadgeSend(_EmitterTestBase):
     def test_non_native_response_signaled_but_asserted(self, mock_post, _cfg):
         """Défense en profondeur : is_copy=1 renvoyé = échec de gate campus → SIGNALÉ
         (log not_native), sans raise (le badge existe, anomalie de réconciliation)."""
-        app = _make_applicant(person_id="PERS-00042")
+        app = _inscrit()
         mock_post.return_value = _badge_resp(is_copy=1)
         with patch(f"{EM}.log_event") as mock_log:
             res = em._send_student_badge_assertion(app.name)
@@ -294,16 +315,20 @@ class TestStudentBadgeSend(_EmitterTestBase):
 class TestStudentBadgeRedrive(_EmitterTestBase):
     @patch(f"{EM}.enqueue_student_badge_assertion")
     def test_redrive_reenqueues_ins_resolved_not_asserted(self, mock_enqueue):
-        app = _make_applicant(person_id="PERS-00042")
+        app = _inscrit()
         frappe.db.set_value("Admission Applicant", app.name, "status", "INS")
         # Non concerné : INS mais badge déjà affirmé.
-        done = _make_applicant(person_id="PERS-00043")
+        done = _make_applicant(person_id="PERS-00043", student_matricule="E261100432")
         frappe.db.set_value("Admission Applicant", done.name,
                             {"status": "INS", "student_badge_asserted": 1})
         # Non concerné : person_id non résolu.
         _make_applicant()
+        # Non concerné (L3-a) : INS, identité résolue, mais pas encore de matricule.
+        attente = _make_applicant(person_id="PERS-00044")
+        frappe.db.set_value("Admission Applicant", attente.name, "status", "INS")
         res = em.redrive_student_badge_assertions()
         enqueued = {c.args[0] for c in mock_enqueue.call_args_list}
         self.assertIn(app.name, enqueued)
         self.assertNotIn(done.name, enqueued)
+        self.assertNotIn(attente.name, enqueued)
         self.assertGreaterEqual(res["redriven"], 1)

@@ -20,6 +20,20 @@ Financial context transported:
     bourses_validees: [mirror_keys],
     promotion: {code, rate, captured_date},
     acompte: {present, montant_xof, encaisse: true} }
+Le pont y ajoute `event_id` = `admission:inscription:<dossier>` (L3-a, contrat
+`L3A/CONTRAT-PONT-INSCRIPTION.md` §1 : la clé d'idempotence du campus est le dossier).
+
+L3-a (E3, plan §2.3) — selon le réglage `identity_emitter_enabled` :
+  - **éteint** (défaut, la production d'aujourd'hui) : le pont part à l'INS comme avant ; tout
+    statut de succès l'acquitte ; le courriel de félicitations est parti à l'INS, sans numéro
+    (`staff.enroll`) ;
+  - **allumé** : le pont attend `person_id` (sans lui, la reprise horaire le renverra) ; il n'est
+    acquitté qu'à la réception du matricule (`message.student`) — sans matricule (cascade du
+    campus rejetée ou en reprise, Q5), le dossier reste « matricule en attente » et la reprise
+    renvoie le même contenu ; à l'accusé, **une seule fois** : le matricule est gardé
+    (`student_matricule`), le courriel de félicitations part avec lui (Q-M-5), puis le badge
+    `student` (ADM-2) est affirmé **dans la même tâche**.
+Dans les deux modes, un matricule reçu est gardé.
 
 Ref: ADM-UF-5a, DEC-221 (UF calculates), §3bis-PROMO (locked rate).
 """
@@ -32,7 +46,12 @@ import requests
 
 import frappe
 
-from admission.api._config import _get_campus_config, _get_uf_config, _pii_transport_allowed  # HELPERS-DEDUP + DAT-2 garde transport
+from admission.api._config import (  # HELPERS-DEDUP + DAT-2 garde transport + réglage L3-a
+    _get_campus_config,
+    _get_uf_config,
+    _pii_transport_allowed,
+    identity_emitter_enabled,
+)
 from admission.api._log import log_event  # OBS-2 : log structuré + corrélation dossier_id
 
 
@@ -129,15 +148,18 @@ def enqueue_bridge_notification(applicant_name):
     )
 
 
-def _mark_bridge(applicant_name, *, ok, error=None):
+def _mark_bridge(applicant_name, *, ok, error=None, matricule=None):
     """LOT P4 — marque l'état d'émission du pont sur le dossier (update_modified=False :
     les fenêtres de rétention reposent sur modified). Trace lisible par le redrive et le staff.
-    L3-a : chaque marquage suit un envoi réel au campus ; il compte l'essai (bridge_attempts)."""
+    L3-a : chaque marquage suit un envoi réel au campus ; il compte l'essai (bridge_attempts) ;
+    un matricule reçu est gardé (`student_matricule`)."""
     from frappe.utils import now_datetime
     values = {"bridge_notified": 1 if ok else 0,
               "bridge_last_error": (str(error)[:500] if error else None)}
     if ok:
         values["bridge_notified_at"] = now_datetime()
+    if matricule:
+        values["student_matricule"] = matricule
     frappe.db.set_value("Admission Applicant", applicant_name, values, update_modified=False)
     frappe.db.sql(
         "UPDATE `tabAdmission Applicant` SET bridge_attempts = COALESCE(bridge_attempts, 0) + 1 WHERE name = %s",
@@ -145,17 +167,48 @@ def _mark_bridge(applicant_name, *, ok, error=None):
     )
 
 
+# Statuts rendus par `_send_bridge_notification` quand le dossier n'est PAS répliqué (mode
+# allumé) : la reprise ne les compte pas comme renvoyés, l'alerte quotidienne les voit.
+EN_ATTENTE_STATUSES = {"waiting_person_id", "matricule_pending"}
+
+
+def inscription_event_id(dossier_id):
+    """La clé d'idempotence du pont, côté campus (contrat §1) : déterministe par dossier."""
+    return f"admission:inscription:{dossier_id}"
+
+
+def _matricule(result):
+    """Le matricule que porte l'accusé (`message.student`, le nom du Student au campus), ou None."""
+    message = result.get("message") if isinstance(result, dict) else None
+    student = message.get("student") if isinstance(message, dict) else None
+    if isinstance(student, str) and student.strip():
+        return student.strip()[:140]
+    return None
+
+
+def _cascade_status(result):
+    message = result.get("message") if isinstance(result, dict) else None
+    cascade = message.get("cascade") if isinstance(message, dict) else None
+    return cascade.get("status") if isinstance(cascade, dict) else None
+
+
 def _send_bridge_notification(applicant_name):
     """POST financial context to campus → Student Applicant INS.
 
     LOT P5 — idempotence d'émission : déjà acquitté (bridge_notified=1) → skip (un rejeu
-    manuel/redrive ne double-POSTe pas ; le récepteur reste idempotent par person_id en
+    manuel/redrive ne double-POSTe pas ; le récepteur reste idempotent par dossier en
     défense en profondeur). Échec → marquage bridge_last_error puis raise (Error Log ; la
-    reprise planifiée renvoie le dossier)."""
+    reprise planifiée renvoie le dossier). Mode allumé (L3-a) : voir la docstring du module."""
     applicant = frappe.get_doc("Admission Applicant", applicant_name)
     if getattr(applicant, "bridge_notified", 0):
         log_event("bridge_inscription", "skipped_already_notified", dossier_id=applicant_name)
         return {"status": "already_notified"}
+    allume = identity_emitter_enabled()
+    if allume and not applicant.person_id:
+        # L'identité n'est pas encore résolue (assertion après l'OTP en retard, ou en revue) :
+        # rien ne part sans elle ; la reprise horaire renverra le dossier dès qu'elle l'est.
+        log_event("bridge_inscription", "waiting_person_id", dossier_id=applicant_name, level="warning")
+        return {"status": "waiting_person_id"}
     config = _get_campus_config()
     if not config:
         log_event("bridge_inscription", "skipped_no_config", dossier_id=applicant_name, level="warning")
@@ -165,6 +218,7 @@ def _send_bridge_notification(applicant_name):
         return None
 
     payload = _build_financial_context(applicant)
+    payload["event_id"] = inscription_event_id(applicant.name)
 
     try:
         resp = requests.post(
@@ -184,16 +238,68 @@ def _send_bridge_notification(applicant_name):
             _mark_bridge(applicant_name, ok=False, error=exc)
             frappe.db.commit()
             raise
-        log_event("bridge_inscription", "success", dossier_id=applicant_name, business_status=status)
-        _mark_bridge(applicant_name, ok=True)
-        frappe.db.commit()
-        return result
     except requests.RequestException as exc:
         log_event("bridge_inscription", "failed", dossier_id=applicant_name, error=str(exc), level="error",
                   alert_type="bridge_inscription")  # OBS-2 HIGH : étudiant pas créé côté campus
         _mark_bridge(applicant_name, ok=False, error=exc)
         frappe.db.commit()
         raise
+
+    matricule = _matricule(result)
+    if not allume:
+        log_event("bridge_inscription", "success", dossier_id=applicant_name, business_status=status)
+        _mark_bridge(applicant_name, ok=True, matricule=matricule)
+        frappe.db.commit()
+        return result
+
+    if not matricule:
+        # Q5 : le campus a pris l'inscription mais sa cascade n'a pas créé l'étudiant (rejetée,
+        # en reprise au guichet S-16). Pas d'accusé : la reprise renvoie le même contenu jusqu'au
+        # matricule (le récepteur rend alors `already_ins` avec lui).
+        cascade = _cascade_status(result)
+        log_event("bridge_inscription", "matricule_pending", dossier_id=applicant_name,
+                  business_status=status, cascade=cascade, level="warning")
+        _mark_bridge(applicant_name, ok=False,
+                     error=f"matricule en attente : campus {status}, cascade {cascade!r}")
+        frappe.db.commit()
+        return {"status": "matricule_pending", "campus": result}
+
+    if not _accuser(applicant_name, matricule):
+        # Une autre tâche du même dossier a posé l'accusé entre-temps (le campus lui a rendu le
+        # même matricule) : courriel et badge sont les siens.
+        log_event("bridge_inscription", "skipped_already_notified", dossier_id=applicant_name)
+        return {"status": "already_notified"}
+    log_event("bridge_inscription", "success", dossier_id=applicant_name, business_status=status)
+    _apres_accuse(applicant_name)
+    return result
+
+
+def _accuser(applicant_name, matricule):
+    """Mode allumé : pose l'accusé et le courriel de félicitations **une seule fois**, dans une
+    seule transaction. Le verrou de ligne (`for_update`) sérialise deux tâches du même dossier :
+    la seconde attend la validation de la première, puis lit l'accusé déjà posé (lecture
+    verrouillante : la dernière version validée, pas l'instantané de la tâche). Rend True si cet
+    appel l'a posé."""
+    if frappe.db.get_value("Admission Applicant", applicant_name, "bridge_notified", for_update=True):
+        return False
+    _mark_bridge(applicant_name, ok=True, matricule=matricule)
+    from admission.api.notifications import send_enrolled
+    send_enrolled(frappe.get_doc("Admission Applicant", applicant_name), student_id=matricule)
+    frappe.db.commit()
+    return True
+
+
+def _apres_accuse(applicant_name):
+    """Mode allumé, après l'accusé : le badge `student` (ADM-2) dans la même tâche. Un échec
+    du badge ne défait pas l'accusé : il est marqué sur le dossier (`student_badge_error`) et
+    journalisé par l'émetteur ; la reprise horaire des badges le renvoie."""
+    from admission.api.identity_emitter import _send_student_badge_assertion
+    try:
+        _send_student_badge_assertion(applicant_name)
+    except requests.RequestException:
+        frappe.logger("bridge").warning(
+            f"Badge student différé pour {applicant_name} (reprise horaire) : {frappe.get_traceback()}"
+        )
 
 
 def enqueue_double_check(applicant_name):
@@ -277,7 +383,10 @@ def redrive_bridge_notifications(alert=True):
     redriven = 0
     for name in names:
         try:
-            _send_bridge_notification(name)
+            sent = _send_bridge_notification(name)
+            # L3-a, mode allumé : en attente de person_id ou du matricule = non répliqué.
+            if isinstance(sent, dict) and sent.get("status") in EN_ATTENTE_STATUSES:
+                continue
             redriven += 1
         except Exception:
             frappe.logger("bridge").warning(
