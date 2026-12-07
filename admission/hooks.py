@@ -257,8 +257,10 @@ user_data_fields = [
 		"filter_by": "email",
 		# LOT G : + applicant_name (nom complet stocké — la PII survivait à l'anonymisation)
 		# AUDIT-RECETTE : + motifs LIBRES (saisie staff — PII potentielle : « contacter au 97… »)
+		# L3-a (D-ADM-ANONYMISATION-DOB-01) : + date_of_birth — le pont et l'assertion d'identité
+		# la transportent ; elle survivait à l'anonymisation (champ Date → NULL, redaction typée).
 		"redact_fields": ["first_name", "last_name", "applicant_name", "email", "phone", "bac_date",
-		                  "motif_incompletude", "motif_refus", "motif_desistement"],
+		                  "date_of_birth", "motif_incompletude", "motif_refus", "motif_desistement"],
 		"partial": 1,
 	},
 ]
