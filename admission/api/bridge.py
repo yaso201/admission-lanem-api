@@ -41,6 +41,7 @@ Ref: ADM-UF-5a, DEC-221 (UF calculates), §3bis-PROMO (locked rate).
 from __future__ import annotations
 
 import json
+import time
 
 import requests
 
@@ -169,7 +170,19 @@ def _mark_bridge(applicant_name, *, ok, error=None, matricule=None):
 
 # Statuts rendus par `_send_bridge_notification` quand le dossier n'est PAS répliqué (mode
 # allumé) : la reprise ne les compte pas comme renvoyés, l'alerte quotidienne les voit.
-EN_ATTENTE_STATUSES = {"waiting_person_id", "matricule_pending"}
+EN_ATTENTE_STATUSES = {"waiting_person_id", "waiting_identity_review", "matricule_pending"}
+
+# L'identité du dossier attend une décision humaine au campus (`review_queued`, D-ADM-REVIEW-01) :
+# le pont ne partira qu'après elle. Écrit sur le dossier (`bridge_last_error`), lisible au staff.
+ATTENTE_REVUE = ("identité en revue au campus (person_review_queued) : le pont attend la "
+                 "décision humaine qui posera person_id")
+
+# La reprise du pont tourne sur la file `default`, que RQ coupe vers 300 s (tâches planifiées
+# horaire et quotidienne) : au-delà de ce budget, elle rend la main ; les dossiers non vus restent
+# comptés et la reprise suivante les reprend (revue de code L3-a, A7). Un envoi dure au plus 30 s
+# (pont) et 15 s (badge), d'où la marge.
+DUREE_MAX_S = 200
+_horloge = time.monotonic
 
 
 def inscription_event_id(dossier_id):
@@ -205,8 +218,10 @@ def _send_bridge_notification(applicant_name):
         return {"status": "already_notified"}
     allume = identity_emitter_enabled()
     if allume and not applicant.person_id:
-        # L'identité n'est pas encore résolue (assertion après l'OTP en retard, ou en revue) :
-        # rien ne part sans elle ; la reprise horaire renverra le dossier dès qu'elle l'est.
+        if getattr(applicant, "person_review_queued", 0):
+            return _attendre_revue(applicant)
+        # L'identité n'est pas encore résolue (assertion après l'OTP en retard) : rien ne part
+        # sans elle ; la reprise horaire renverra le dossier dès qu'elle l'est.
         log_event("bridge_inscription", "waiting_person_id", dossier_id=applicant_name, level="warning")
         return {"status": "waiting_person_id"}
     config = _get_campus_config()
@@ -274,6 +289,24 @@ def _send_bridge_notification(applicant_name):
     return result
 
 
+def _attendre_revue(applicant):
+    """Mode allumé : l'identité du dossier est en revue humaine au campus (`review_queued`) —
+    l'étudiant inscrit n'existera pas au campus avant cette décision. Ce n'est pas une attente
+    ordinaire (revue de code L3-a, A2) : la première fois, l'erreur est écrite sur le dossier
+    (`bridge_last_error`) et l'alerte `bridge_inscription` part ; ensuite, la reprise horaire la
+    revoit sans réalerter. Aucun envoi, aucun essai compté ; l'alerte quotidienne compte le
+    dossier parmi les non répliqués."""
+    premiere = applicant.bridge_last_error != ATTENTE_REVUE
+    if premiere:
+        frappe.db.set_value("Admission Applicant", applicant.name, "bridge_last_error",
+                            ATTENTE_REVUE, update_modified=False)
+        frappe.db.commit()
+    log_event("bridge_inscription", "waiting_identity_review", dossier_id=applicant.name,
+              level="error" if premiere else "warning",
+              alert_type="bridge_inscription" if premiere else None)
+    return {"status": "waiting_identity_review"}
+
+
 def _accuser(applicant_name, matricule):
     """Mode allumé : pose l'accusé et le courriel de félicitations **une seule fois**, dans une
     seule transaction. Le verrou de ligne (`for_update`) sérialise deux tâches du même dossier :
@@ -292,7 +325,9 @@ def _accuser(applicant_name, matricule):
 def _apres_accuse(applicant_name):
     """Mode allumé, après l'accusé : le badge `student` (ADM-2) dans la même tâche. Un échec
     du badge ne défait pas l'accusé : il est marqué sur le dossier (`student_badge_error`) et
-    journalisé par l'émetteur ; la reprise horaire des badges le renvoie."""
+    journalisé par l'émetteur ; la reprise horaire des badges le renvoie. Toute autre erreur
+    (revue de code L3-a, A6) est annulée, tracée en Error Log, et ne remonte pas : l'accusé est
+    déjà validé, la tâche et la reprise du pont le comptent comme répliqué."""
     from admission.api.identity_emitter import _send_student_badge_assertion
     try:
         _send_student_badge_assertion(applicant_name)
@@ -300,6 +335,12 @@ def _apres_accuse(applicant_name):
         frappe.logger("bridge").warning(
             f"Badge student différé pour {applicant_name} (reprise horaire) : {frappe.get_traceback()}"
         )
+    except Exception:
+        frappe.db.rollback()
+        frappe.log_error(title=f"Badge student après l'accusé : dossier {applicant_name}")
+        log_event("student_badge", "failed_after_ack", dossier_id=applicant_name, level="error",
+                  alert_type="student_badge")
+        frappe.db.commit()
 
 
 def enqueue_double_check(applicant_name):
@@ -374,17 +415,35 @@ def redrive_bridge_notifications(alert=True):
     on veut le résultat), idempotent (skip si acquitté entre-temps), alerte System
     Manager s'il reste des dossiers non répliqués après le passage (si `alert`). Non-bloquant
     par dossier : un échec n'arrête pas la file.
+
+    Revue de code L3-a : n'est compté renvoyé qu'un dossier réellement parti (A4) — un envoi
+    bloqué par la garde de transport (DAT-2) reste à répliquer et l'alerte le voit. Sans campus
+    configuré (la production d'aujourd'hui), rien ne peut partir : ces dossiers restent comptés
+    (`no_config`) mais l'alerte se tait sur eux, comme aujourd'hui. Au-delà de `DUREE_MAX_S`,
+    la reprise rend la main ; les dossiers non vus restent à répliquer (A7).
     """
     names = frappe.get_all(
         "Admission Applicant",
         filters={"status": "INS", "anonymized": ("!=", 1), "bridge_notified": ("!=", 1)},
         pluck="name",
     )
-    redriven = 0
-    for name in names:
+    campus_configure = bool(_get_campus_config())
+    debut = _horloge()
+    redriven = sans_campus = 0
+    for vus, name in enumerate(names):
+        if _horloge() - debut > DUREE_MAX_S:
+            frappe.logger("bridge").warning(
+                f"Bridge redrive: time budget {DUREE_MAX_S} s reached, {len(names) - vus} not seen "
+                f"(next run)."
+            )
+            break
         try:
             sent = _send_bridge_notification(name)
-            # L3-a, mode allumé : en attente de person_id ou du matricule = non répliqué.
+            if sent is None:
+                # Rien n'est parti : pas de campus configuré, ou garde de transport (DAT-2).
+                sans_campus += 0 if campus_configure else 1
+                continue
+            # Mode allumé : en attente de person_id, de la revue d'identité ou du matricule.
             if isinstance(sent, dict) and sent.get("status") in EN_ATTENTE_STATUSES:
                 continue
             redriven += 1
@@ -393,12 +452,16 @@ def redrive_bridge_notifications(alert=True):
                 f"Bridge redrive failed for {name}: {frappe.get_traceback()}"
             )
     remaining = len(names) - redriven
-    if remaining > 0 and alert:
-        _alert_unbridged_inscriptions(remaining)
+    if remaining - sans_campus > 0 and alert:
+        _alert_unbridged_inscriptions(remaining - sans_campus)
     frappe.logger("bridge").info(
-        f"Bridge redrive: {redriven}/{len(names)} re-sent, {remaining} still pending."
+        f"Bridge redrive: {redriven}/{len(names)} re-sent, {remaining} still pending"
+        f"{f' ({sans_campus} without campus configuration)' if sans_campus else ''}."
     )
-    return {"redriven": redriven, "candidates": len(names), "remaining": remaining}
+    bilan = {"redriven": redriven, "candidates": len(names), "remaining": remaining}
+    if sans_campus:
+        bilan["no_config"] = sans_campus
+    return bilan
 
 
 def _alert_unbridged_inscriptions(count):

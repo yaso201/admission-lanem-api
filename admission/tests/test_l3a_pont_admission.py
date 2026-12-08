@@ -15,6 +15,7 @@ Le campus est simulé au niveau de `requests.post` (aucun appel réseau). Le com
 neutralisé côté harnais, sauf dans le test des deux tâches, qui valide et nettoie lui-même.
 """
 
+import itertools
 import threading
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
@@ -222,6 +223,45 @@ class TestL3APontAllume(_Base):
             em.redrive_student_badge_assertions()
         self.assertIn(nom, {c.args[0] for c in file_.call_args_list})
 
+    def test_allume_identite_en_revue_le_pont_le_dit_et_alerte_une_fois(self):
+        """Revue de code (A2) : l'identité en revue humaine au campus n'est pas une attente
+        ordinaire — le dossier le dit (`bridge_last_error`), l'alerte part une fois ; rien ne
+        part, aucun essai n'est compté, la reprise ne le compte pas comme répliqué."""
+        nom = _dossier(person_id=None)
+        frappe.db.set_value("Admission Applicant", nom, "person_review_queued", 1, update_modified=False)
+        campus = Campus(accuse=lambda d: _accuse(d))
+        with patch(f"{BRIDGE}.log_event") as journal:
+            premier, courriel = self._envoyer(nom, campus)
+            second, _ = self._envoyer(nom, campus)
+        self.assertEqual(premier, {"status": "waiting_identity_review"})
+        self.assertEqual(second, {"status": "waiting_identity_review"})
+        self.assertEqual(campus.pont, [])
+        courriel.assert_not_called()
+        self.assertTrue(_champ(nom, "bridge_last_error").startswith("identité en revue au campus"))
+        self.assertEqual(_champ(nom, "bridge_attempts"), 0)
+        self.assertEqual(_champ(nom, "bridge_notified"), 0)
+        alertes = [c for c in journal.call_args_list if c.kwargs.get("alert_type") == "bridge_inscription"]
+        self.assertEqual(len(alertes), 1, journal.call_args_list)
+        self.assertIn("waiting_identity_review", bridge.EN_ATTENTE_STATUSES)
+
+    def test_allume_une_erreur_imprevue_du_badge_ne_defait_pas_l_accuse(self):
+        """Revue de code (A6) : après l'accusé, une erreur du badge autre que réseau ne remonte
+        pas (l'accusé est validé) ; elle est tracée en Error Log."""
+        nom = _dossier()
+        campus = Campus(accuse=lambda d: _accuse(d))
+        with patch(f"{em.__name__}._send_student_badge_assertion", side_effect=KeyError("imprévu")), \
+             patch.object(frappe.db, "rollback"), patch("frappe.log_error") as trace:
+            try:
+                resultat, courriel = self._envoyer(nom, campus)
+            except KeyError:
+                self.fail("l'erreur imprévue du badge remonte après l'accusé")
+        self.assertEqual(resultat["message"]["student"], MAT)
+        self.assertEqual(_champ(nom, "bridge_notified"), 1)
+        self.assertEqual(_champ(nom, "student_matricule"), MAT)
+        courriel.assert_called_once()
+        trace.assert_called_once()
+        self.assertIn(nom, trace.call_args.kwargs["title"])
+
 
 class TestL3APontDeuxTaches(FrappeTestCase):
     """Deux tâches du même dossier (la mise en file de l'INS et la reprise horaire) qui se
@@ -279,18 +319,48 @@ class TestL3APontDeuxTaches(FrappeTestCase):
 
 
 class TestL3ARepriseDuPont(TestCase):
-    """La reprise compte les dossiers en attente (person_id, matricule) comme non répliqués."""
+    """La reprise compte les dossiers en attente (person_id, revue, matricule) et ceux que rien
+    n'a fait partir comme non répliqués (revue de code, A4) ; sans campus configuré, elle se tait
+    comme aujourd'hui ; au-delà de son budget de temps, elle rend la main (A7)."""
 
     @patch(f"{BRIDGE}._alert_unbridged_inscriptions")
     @patch(f"{BRIDGE}._send_bridge_notification")
+    @patch(f"{BRIDGE}._get_campus_config", return_value=CFG)
     @patch(f"{BRIDGE}.frappe")
-    def test_les_attentes_restent_a_repliquer(self, mf, envoi, alerte):
-        mf.get_all.return_value = ["A", "B", "C", "D"]
+    def test_les_attentes_restent_a_repliquer(self, mf, _cfg, envoi, alerte):
+        mf.get_all.return_value = ["A", "B", "C", "D", "E"]
         envoi.side_effect = [{"status": "waiting_person_id"}, {"status": "matricule_pending"},
-                             {"message": {"status": "created_and_ins", "student": MAT}}, None]
+                             {"message": {"status": "created_and_ins", "student": MAT}}, None,
+                             {"status": "waiting_identity_review"}]
         resultat = bridge.redrive_bridge_notifications()
-        # D (None : pas de configuration, mode éteint) reste compté comme aujourd'hui.
-        self.assertEqual(resultat, {"redriven": 2, "candidates": 4, "remaining": 2})
+        # D (None, campus configuré : la garde de transport a bloqué l'envoi) n'est pas parti.
+        self.assertEqual(resultat, {"redriven": 1, "candidates": 5, "remaining": 4})
+        alerte.assert_called_once_with(4)
+
+    @patch(f"{BRIDGE}._alert_unbridged_inscriptions")
+    @patch(f"{BRIDGE}._send_bridge_notification")
+    @patch(f"{BRIDGE}._get_campus_config", return_value=None)
+    @patch(f"{BRIDGE}.frappe")
+    def test_sans_campus_configure_l_alerte_se_tait_comme_aujourd_hui(self, mf, _cfg, envoi, alerte):
+        mf.get_all.return_value = ["A", "B", "C"]
+        envoi.side_effect = [None, None, Exception("base coupée")]
+        resultat = bridge.redrive_bridge_notifications()
+        self.assertEqual(envoi.call_count, 3)                     # chaque dossier vu, comme aujourd'hui
+        self.assertEqual(resultat, {"redriven": 0, "candidates": 3, "remaining": 3, "no_config": 2})
+        alerte.assert_called_once_with(1)                         # seul l'échec réel alerte
+
+    @patch(f"{BRIDGE}._alert_unbridged_inscriptions")
+    @patch(f"{BRIDGE}._send_bridge_notification")
+    @patch(f"{BRIDGE}._get_campus_config", return_value=CFG)
+    @patch(f"{BRIDGE}.frappe")
+    def test_au_dela_du_budget_la_reprise_rend_la_main(self, mf, _cfg, envoi, alerte):
+        mf.get_all.return_value = ["A", "B", "C"]
+        envoi.return_value = {"message": {"status": "created_and_ins", "student": MAT}}
+        temps = itertools.chain([0.0, 0.0], itertools.repeat(10_000.0))
+        with patch(f"{BRIDGE}._horloge", side_effect=lambda: next(temps), create=True):
+            resultat = bridge.redrive_bridge_notifications()
+        envoi.assert_called_once_with("A")
+        self.assertEqual(resultat, {"redriven": 1, "candidates": 3, "remaining": 2})
         alerte.assert_called_once_with(2)
 
 
