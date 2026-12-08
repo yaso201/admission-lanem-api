@@ -8,6 +8,7 @@ Centralisés ici (refactoring ISO-FONCTIONNEL : comportement strictement inchang
 """
 
 import frappe
+from frappe.utils import cint
 
 
 def _get_campus_config():
@@ -18,6 +19,15 @@ def _get_campus_config():
 	if not token:
 		return None
 	return {"url": url, "token": token}
+
+
+def identity_emitter_enabled():
+	"""L3-a (E3) — le réglage de bascule de l'émetteur d'identité, clé `identity_emitter_enabled`
+	du `site_config`. **Absent = éteint = l'admission d'aujourd'hui** : le dépôt résout la personne
+	au campus (ou la forge `PERS-REC-` sous `allow_local_person_resolution`, ou 503), aucune
+	assertion d'identité ni de badge n'est émise. Allumé (geste écrit de L3-b) : le dépôt n'appelle
+	plus le campus ; l'identité est affirmée après l'OTP, le badge student à l'INS (ADM-1, ADM-2)."""
+	return bool(cint(frappe.conf.get("identity_emitter_enabled")))
 
 
 def _get_uf_config():

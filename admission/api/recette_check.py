@@ -29,7 +29,7 @@ SCHEDULER_JOBS = (  # hooks.py scheduler_events.daily — garde anti-dérive
     "admission.api.public.expire_stale_online_pending",
     "admission.api.notifications.remind_dormant_sop_dossiers",
     "admission.api.retention.notify_expiring_drafts",
-    "admission.api.bridge.redrive_bridge_notifications",  # LOT P4
+    "admission.api.bridge.redrive_bridge_notifications",  # LOT P4 (avec l'alerte quotidienne)
     "admission.api.alerting.send_daily_digest",  # OBS-2 : digest opérationnel quotidien
     # TEST-HYGIENE (D-SCHEDULER-DRIFT) : 2 jobs qui TOURNAIENT déjà mais absents de la liste —
     # le gate anti-drift était aveugle sur eux (il ne vérifiait que 10/12).
@@ -38,6 +38,11 @@ SCHEDULER_JOBS = (  # hooks.py scheduler_events.daily — garde anti-dérive
     # SESSIONS-AUTO-FERMETURE : fermeture quotidienne des sessions échues.
     "admission.api.sessions.close_expired_sessions",
     "admission.api.calendar_reminders.send_calendar_reminders",   # CAL-AMEL (DEC-O)
+)
+SCHEDULER_JOBS_HOURLY = (  # hooks.py scheduler_events.hourly — L3-a (D-ADM-ENQUEUE-RETRY-01)
+    "admission.api.bridge.redrive_bridge_notifications_hourly",
+    "admission.api.identity_emitter.redrive_identity_assertions",  # ADM-1 (DEC-AUTH-27)
+    "admission.api.identity_emitter.redrive_student_badge_assertions",  # ADM-2 (DEC-273/DEC-AUTH-26)
 )
 
 
@@ -112,10 +117,28 @@ def _check_fedapay_webhook():
 
 def _check_local_person():
     """Garde-fou : la résolution Person LOCALE (recette sans campus) ne doit jamais
-    atteindre la prod — le pont INS exige le vrai campus."""
+    atteindre la prod — le pont INS exige le vrai campus.
+    L3-a (E3) : selon le réglage `identity_emitter_enabled`. Éteint (défaut) : la forge
+    `PERS-REC-` existe encore derrière `allow_local_person_resolution` → FAIL si posé, comme
+    aujourd'hui. Allumé (ADM-1, DEC-AUTH-27) : le dépôt ne résout plus rien, le drapeau est
+    inerte → WARN s'il traîne en config."""
+    from admission.api._config import identity_emitter_enabled
+    if identity_emitter_enabled():
+        if frappe.conf.get("allow_local_person_resolution"):
+            return WARN, "allow_local_person_resolution encore en config mais INERTE (émetteur allumé, ADM-1) — à supprimer de site_config"
+        return PASS, "résolution Person async post-OTP via l'émetteur (ADM-1)"
     if frappe.conf.get("allow_local_person_resolution"):
         return FAIL, "allow_local_person_resolution actif — Person LOCALE recette (PERS-REC-), à retirer + brancher le campus avant prod"
     return PASS, "résolution Person déléguée au campus"
+
+
+def _check_identity_emitter_mode():
+    """L3-a (E3) : dit le mode du réglage de bascule, sans juger (le basculer est un geste de L3-b)."""
+    from admission.api._config import identity_emitter_enabled
+    if identity_emitter_enabled():
+        return PASS, ("allumé : dépôt sans appel au campus, identité affirmée après l'OTP, "
+                      "badge student à l'INS (ADM-1, ADM-2)")
+    return PASS, "éteint (défaut) : dépôt résolu au campus, aucune assertion d'identité ni de badge"
 
 
 def _check_expose_dev_otp():
@@ -250,10 +273,13 @@ def _check_scheduler():
         return FAIL, "scheduler désactivé — relances SOP/préavis purge/rétention/syncs ne tourneront pas"
     hooks = frappe.get_hooks("scheduler_events") or {}
     daily = hooks.get("daily") or []
+    hourly = hooks.get("hourly") or []
     missing = [j for j in SCHEDULER_JOBS if j not in daily]
+    missing += [j for j in SCHEDULER_JOBS_HOURLY if j not in hourly]
     if missing:
-        return FAIL, f"jobs daily attendus absents des hooks : {missing}"
-    return PASS, f"actif, {len(SCHEDULER_JOBS)} jobs daily câblés"
+        return FAIL, f"jobs attendus absents des hooks : {missing}"
+    return PASS, (f"actif, {len(SCHEDULER_JOBS)} jobs daily et {len(SCHEDULER_JOBS_HOURLY)} "
+                  f"jobs hourly câblés")
 
 
 def _check_bridge_reachable():
@@ -303,6 +329,7 @@ CHECKS = [
     ("SEC-fedapay", "Clés marchand FedaPay (2)", _check_fedapay_keys),
     ("MODE-fedapay", "Mode FedaPay (mock interdit, sandbox toléré)", _check_fedapay_mode),
     ("MODE-local-person", "Résolution Person via campus (pas de locale)", _check_local_person),
+    ("MODE-identity-emitter", "Émetteur d'identité (identity_emitter_enabled)", _check_identity_emitter_mode),
     # ── URLs / transport (DAT-2 : https obligatoire hors developer_mode) ──
     ("URL-campus", "campus_base_url en https", _check_url(
         "campus_base_url", "résolution Person impossible (création de dossier bloquée)")),

@@ -8,6 +8,12 @@ Tests the helper function directly (bypasses @frappe.whitelist on create_dossier
 4. Campus timeout → None
 5. Campus returns empty response → None
 6. Config missing → None
+
+L3-a (E3) : restauré depuis `main` (b19e3a0). ADM-1 l'avait supprimé avec la fonction ; elle
+revient derrière le réglage `identity_emitter_enabled` éteint (le défaut, = la production
+d'aujourd'hui), et ces assertions la gardent. Le mode allumé est prouvé par test_l3a_bascule.
+Seul écart avec `main` : le faux jeton du dernier test s'écrit `test-jeton` (et non plus
+`secret-token`), pour que le garde-fou des secrets le reconnaisse comme un exemple.
 """
 
 from __future__ import annotations
@@ -144,7 +150,7 @@ class TestResolvePersonPayload(TestCase):
     """Verify the HTTP request is correctly formatted."""
 
     @patch(f"{PUBLIC}.requests.post")
-    @patch(f"{PUBLIC}._get_campus_config", return_value={"url": "https://campus:8000", "token": "secret-token"})
+    @patch(f"{PUBLIC}._get_campus_config", return_value={"url": "https://campus:8000", "token": "test-jeton"})
     @patch(f"{PUBLIC}.frappe")
     def test_correct_url_and_headers(self, mock_frappe, mock_config, mock_post):
         from admission.api.public import _resolve_person_from_campus, CAMPUS_ENSURE_PERSON_PATH
@@ -156,5 +162,5 @@ class TestResolvePersonPayload(TestCase):
         call_args = mock_post.call_args
         expected_url = "https://campus:8000" + CAMPUS_ENSURE_PERSON_PATH
         self.assertEqual(call_args.args[0], expected_url)
-        self.assertEqual(call_args.kwargs["headers"]["X-API-Key"], "secret-token")
+        self.assertEqual(call_args.kwargs["headers"]["X-API-Key"], "test-jeton")
         self.assertEqual(call_args.kwargs["timeout"], 15)

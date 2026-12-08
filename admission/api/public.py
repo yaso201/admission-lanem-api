@@ -13,6 +13,7 @@ from frappe.rate_limiter import rate_limit
 from frappe.utils import add_days, add_to_date, cint, get_datetime, getdate, now_datetime, validate_email_address
 
 from admission.api._config import _get_campus_config, _pii_transport_allowed  # HELPERS-DEDUP + DAT-2 garde transport
+from admission.api._config import identity_emitter_enabled  # L3-a (E3) : réglage de bascule
 from admission.api._log import log_event  # OBS-2 : log structuré + corrélation dossier_id
 
 
@@ -1521,9 +1522,18 @@ def create_dossier():
 	if identity_err:
 		return identity_err
 
-	person_id = _resolve_person_from_campus(email, first_name, last_name, phone)
-	if not person_id:
-		return _error("PERSON_RESOLUTION_FAILED", "Impossible de résoudre l'identité Person auprès du campus. Réessayez.", 503)
+	# L3-a (E3) : le réglage de bascule `identity_emitter_enabled` (absent = éteint).
+	# - Éteint (défaut, = la production d'aujourd'hui) : résolution SYNCHRONE au campus, ou
+	#   forge locale PERS-REC- sous `allow_local_person_resolution`, sinon 503 — inchangé.
+	# - Allumé (DEC-AUTH-27 / ADR-003 INV-3, geste de L3-b) : le dépôt N'APPELLE PAS le
+	#   registre (fin du SPOF — emela injoignable ne bloque jamais un candidat) ; l'Applicant
+	#   naît avec la copie d'identité LOCALE ; person_id reste NULL, résolu en ASYNC POST-OTP
+	#   par identity_emitter (fin de la forge PERS-REC-*). Cf. recon b9c4ca9 (Q5).
+	person_id = None
+	if not identity_emitter_enabled():
+		person_id = _resolve_person_from_campus(email, first_name, last_name, phone)
+		if not person_id:
+			return _error("PERSON_RESOLUTION_FAILED", "Impossible de résoudre l'identité Person auprès du campus. Réessayez.", 503)
 
 	token = _generate_token()
 	applicant = frappe.get_doc(
@@ -1666,6 +1676,11 @@ def verify_otp(dossier_id=None, token=None, email_otp=None, phone_otp=None):
 	applicant.save(ignore_permissions=True)
 	frappe.db.commit()
 	log_event("verify_otp", "success", dossier_id=applicant.name)
+	# DEC-AUTH-27 : assertion d'identité POST-OTP, ASYNC/non-bloquante (idempotente,
+	# no-op si déjà résolue/en revue). Le dépôt a abouti sans registre ; c'est ici que
+	# le person_id réel est demandé au registre campus (outbox, jamais au dépôt).
+	from admission.api.identity_emitter import enqueue_identity_assertion
+	enqueue_identity_assertion(applicant.name)
 	return _ok({"dossier_id": applicant.name, "otp_verified": True, "token": new_token})
 
 
@@ -2177,6 +2192,10 @@ def claim_recovered_dossier(recovery_token=None, dossier_id=None):
 	# (préfixe du HMAC de l'adresse, jamais l'e-mail en clair) + horodatage (log_event).
 	log_event("claim_recovered_dossier", "success", dossier_id=doc.name,
 		identity=_identity_recovery_digest(doc.email or "")[:12])
+	# DEC-AUTH-27 : 2ᵉ chemin `otp_verified=1` (reprise) → même assertion identité
+	# async/idempotente. Un dossier repris qui n'a pas encore de person_id le résout ici.
+	from admission.api.identity_emitter import enqueue_identity_assertion
+	enqueue_identity_assertion(doc.name)
 	return _ok({"dossier_id": doc.name, "token": new_token, "statut": doc.status})
 
 
@@ -2686,6 +2705,11 @@ def declare_enrollment_payment_offline(
 	})
 
 
+# L3-a (E3) : rebranché TEL QUEL derrière le réglage éteint (`identity_emitter_enabled`
+# absent = la production d'aujourd'hui). ADM-1 l'avait retiré à sec ; il ne sert plus qu'au
+# mode éteint. Allumé (L3-b), la résolution d'identité est ASYNC POST-OTP via
+# `admission/api/identity_emitter.py` (cible = récepteur §4 vivant `receive_identity_event`),
+# et ce chemin — l'endpoint `external.v1.person_api`, absent du campus — n'est plus appelé.
 CAMPUS_ENSURE_PERSON_PATH = "/api/method/portal_app.api.external.v1.person_api.ensure_person"
 
 
