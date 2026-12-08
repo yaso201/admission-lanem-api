@@ -404,41 +404,58 @@ def _error_detail(response):
 # ---------------------------------------------------------------------------
 
 
+def _erreur_permanente(erreur, debuts):
+    """Vrai si l'erreur marquée au dossier est PERMANENTE (revue de code L3-a, A1) : un 4xx
+    du récepteur (`récepteur:`) ou un person_id hors format. La reprise horaire ne la rejoue
+    pas — elle reproduirait la même erreur toutes les heures, et une alerte à chaque fois.
+    Le geste humain, une fois la cause corrigée (jeton, scope, registre) : effacer l'erreur
+    du dossier (`identity_last_error` ou `student_badge_error`) ; la reprise suivante le
+    reprend."""
+    return bool(erreur) and str(erreur).startswith(debuts)
+
+
 def redrive_identity_assertions():
     """Reprise horaire (patron redrive_bridge) : ré-enfile les dossiers OTP-vérifiés,
     NON résolus et NON en revue (config absente au moment de l'OTP, panne réseau
-    épuisée…). Idempotent (event_id) ; ne touche jamais un `review_queued`. Réglage éteint
-    (L3-a, E3) : rien."""
+    épuisée…). Idempotent (event_id) ; ne touche jamais un `review_queued`, ni un dossier
+    en erreur permanente (`_erreur_permanente`, compté à part). Réglage éteint (L3-a, E3) :
+    rien."""
     if not identity_emitter_enabled():
         return {"redriven": 0, "disabled": True}
-    pending = frappe.get_all(
+    candidats = frappe.get_all(
         "Admission Applicant",
         filters={"otp_verified": 1, "person_review_queued": 0,
                  "person_resolved": 0, "person_id": ["in", ["", None]]},
-        pluck="name",
+        fields=["name", "identity_last_error"],
     )
+    pending = [c.name for c in candidats
+               if not _erreur_permanente(c.identity_last_error,
+                                         ("récepteur:", "person_id campus hors format"))]
     for name in pending:
         enqueue_identity_assertion(name)
     if pending:
         frappe.logger("identity_assert").info(f"redrive_identity_assertions: {len(pending)} ré-enfilés.")
-    return {"redriven": len(pending)}
+    return {"redriven": len(pending), "permanent": len(candidats) - len(pending)}
 
 
 def redrive_student_badge_assertions():
     """Reprise horaire du badge student : ré-enfile les INSCRITS (status=INS) dont
     l'identité est résolue (person_id posé) et **le matricule reçu** (accusé du pont, L3-a),
-    mais dont le badge n'est PAS encore affirmé (panne réseau ou récepteur à l'accusé).
+    mais dont le badge n'est PAS encore affirmé (panne réseau à l'accusé). Un refus du
+    récepteur (4xx) est permanent : pas rejoué (`_erreur_permanente`, compté à part).
     Idempotent (event_id). Réglage éteint (L3-a, E3) : rien."""
     if not identity_emitter_enabled():
         return {"redriven": 0, "disabled": True}
-    pending = frappe.get_all(
+    candidats = frappe.get_all(
         "Admission Applicant",
         filters={"status": "INS", "student_badge_asserted": 0, "person_id": ["is", "set"],
                  "student_matricule": ["is", "set"]},
-        pluck="name",
+        fields=["name", "student_badge_error"],
     )
+    pending = [c.name for c in candidats
+               if not _erreur_permanente(c.student_badge_error, ("récepteur:",))]
     for name in pending:
         enqueue_student_badge_assertion(name)
     if pending:
         frappe.logger("student_badge").info(f"redrive_student_badge_assertions: {len(pending)} ré-enfilés.")
-    return {"redriven": len(pending)}
+    return {"redriven": len(pending), "permanent": len(candidats) - len(pending)}

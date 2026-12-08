@@ -332,3 +332,40 @@ class TestStudentBadgeRedrive(_EmitterTestBase):
         self.assertNotIn(done.name, enqueued)
         self.assertNotIn(attente.name, enqueued)
         self.assertGreaterEqual(res["redriven"], 1)
+
+
+class TestL3ARedriveSansErreurPermanente(_EmitterTestBase):
+    """Revue de code L3-a (A1) : une erreur permanente (4xx du récepteur, person_id hors
+    format) n'est pas rejouée chaque heure ; une erreur réseau l'est."""
+
+    @patch(f"{EM}.enqueue_identity_assertion")
+    def test_la_reprise_d_identite_saute_les_erreurs_permanentes(self, mock_enqueue):
+        dossiers = {}
+        for cle, erreur in (("reseau", "réseau: refused"), ("vierge", None),
+                            ("refus", "récepteur: 403: scope refusé"),
+                            ("format", "person_id campus hors format: BADFORMAT-123")):
+            app = _make_applicant(email=f"l3a-{cle}-{frappe.generate_hash(length=6)}@x.bj")
+            frappe.db.set_value("Admission Applicant", app.name,
+                                {"otp_verified": 1, "identity_last_error": erreur})
+            dossiers[cle] = app.name
+        res = em.redrive_identity_assertions()
+        enqueued = {c.args[0] for c in mock_enqueue.call_args_list}
+        self.assertIn(dossiers["reseau"], enqueued)
+        self.assertIn(dossiers["vierge"], enqueued)
+        self.assertNotIn(dossiers["refus"], enqueued)
+        self.assertNotIn(dossiers["format"], enqueued)
+        self.assertGreaterEqual(res["permanent"], 2)
+
+    @patch(f"{EM}.enqueue_student_badge_assertion")
+    def test_la_reprise_du_badge_saute_un_refus_du_recepteur(self, mock_enqueue):
+        dossiers = {}
+        for cle, erreur in (("reseau", "réseau: refused"), ("refus", "récepteur: 403: scope refusé")):
+            app = _inscrit(email=f"l3a-{cle}-{frappe.generate_hash(length=6)}@x.bj")
+            frappe.db.set_value("Admission Applicant", app.name,
+                                {"status": "INS", "student_badge_error": erreur})
+            dossiers[cle] = app.name
+        res = em.redrive_student_badge_assertions()
+        enqueued = {c.args[0] for c in mock_enqueue.call_args_list}
+        self.assertIn(dossiers["reseau"], enqueued)
+        self.assertNotIn(dossiers["refus"], enqueued)
+        self.assertGreaterEqual(res["permanent"], 1)
