@@ -56,6 +56,11 @@ class AdmissionApplicant(Document):
 				elif new_status == "INS":
 					self._gate_enrollment_fee_paid()
 					self._gate_data_transfer_consent()
+					# L3-a (revue de code, A3/A5) : une INS réglage allumé diffère à l'accusé du pont
+					# le courriel de félicitations et le double contrôle UF ; le dossier le garde, pour
+					# que l'accusé fasse ce que l'INS a différé, même si le réglage a changé entre-temps.
+					from admission.api._config import identity_emitter_enabled
+					self.ins_deferred_to_ack = 1 if identity_emitter_enabled() else 0
 
 	def validate_workflow(self):
 		"""Clôture institutionnelle : bypass ciblé de la topologie, jamais des invariants métier."""
@@ -214,6 +219,10 @@ class AdmissionApplicant(Document):
 			)
 
 	def _trigger_double_check(self):
+		if getattr(self, "ins_deferred_to_ack", 0) == 1:
+			# L3-a (revue de code, A5) : réglage allumé, person_id n'est peut-être pas encore
+			# résolu ; le double contrôle part après l'accusé du pont (bridge._apres_accuse).
+			return
 		from admission.api.bridge import enqueue_double_check
 		try:
 			enqueue_double_check(self.name)

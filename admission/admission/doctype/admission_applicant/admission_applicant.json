@@ -64,6 +64,7 @@
   "student_badge_asserted",
   "student_badge_asserted_at",
   "student_badge_error",
+  "ins_deferred_to_ack",
   "consent_section",
   "consent_data_processing",
   "consent_data_processing_at",
@@ -461,6 +462,16 @@
    "fieldtype": "Small Text",
    "hidden": 1,
    "label": "Student Badge Last Error",
+   "read_only": 1
+  },
+  {
+   "default": "0",
+   "description": "L3-a : l'INS a eu lieu réglage identity_emitter_enabled allumé ; le courriel de félicitations et le double contrôle UF attendent l'accusé du pont (person_id résolu, matricule reçu).",
+   "fieldname": "ins_deferred_to_ack",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "label": "INS Deferred To Bridge Ack",
+   "no_copy": 1,
    "read_only": 1
   },
   {

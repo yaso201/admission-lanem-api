@@ -263,6 +263,12 @@ def _send_bridge_notification(applicant_name):
     matricule = _matricule(result)
     if not allume:
         log_event("bridge_inscription", "success", dossier_id=applicant_name, business_status=status)
+        if getattr(applicant, "ins_deferred_to_ack", 0) == 1:
+            # INS faite réglage allumé, réglage éteint depuis (revue de code, A3) : l'accusé fait
+            # ce que l'INS a différé — courriel et double contrôle ; pas de badge (éteint).
+            if _accuser(applicant_name, matricule):
+                _apres_accuse(applicant_name, badge=False)
+            return result
         _mark_bridge(applicant_name, ok=True, matricule=matricule)
         frappe.db.commit()
         return result
@@ -308,39 +314,53 @@ def _attendre_revue(applicant):
 
 
 def _accuser(applicant_name, matricule):
-    """Mode allumé : pose l'accusé et le courriel de félicitations **une seule fois**, dans une
-    seule transaction. Le verrou de ligne (`for_update`) sérialise deux tâches du même dossier :
-    la seconde attend la validation de la première, puis lit l'accusé déjà posé (lecture
-    verrouillante : la dernière version validée, pas l'instantané de la tâche). Rend True si cet
-    appel l'a posé."""
-    if frappe.db.get_value("Admission Applicant", applicant_name, "bridge_notified", for_update=True):
+    """Pose l'accusé **une seule fois**, dans une seule transaction, avec le courriel de
+    félicitations si l'INS l'a différé (`ins_deferred_to_ack`, revue de code A3 : une INS faite
+    réglage éteint a déjà eu le sien). Le verrou de ligne (`for_update`) sérialise deux tâches
+    du même dossier : la seconde attend la validation de la première, puis lit l'accusé déjà
+    posé (lecture verrouillante : la dernière version validée, pas l'instantané de la tâche).
+    Rend True si cet appel l'a posé."""
+    notifie, differe = frappe.db.get_value("Admission Applicant", applicant_name,
+                                           ["bridge_notified", "ins_deferred_to_ack"], for_update=True)
+    if notifie:
         return False
     _mark_bridge(applicant_name, ok=True, matricule=matricule)
-    from admission.api.notifications import send_enrolled
-    send_enrolled(frappe.get_doc("Admission Applicant", applicant_name), student_id=matricule)
+    if differe == 1:
+        from admission.api.notifications import send_enrolled
+        send_enrolled(frappe.get_doc("Admission Applicant", applicant_name), student_id=matricule)
     frappe.db.commit()
     return True
 
 
-def _apres_accuse(applicant_name):
-    """Mode allumé, après l'accusé : le badge `student` (ADM-2) dans la même tâche. Un échec
-    du badge ne défait pas l'accusé : il est marqué sur le dossier (`student_badge_error`) et
-    journalisé par l'émetteur ; la reprise horaire des badges le renvoie. Toute autre erreur
-    (revue de code L3-a, A6) est annulée, tracée en Error Log, et ne remonte pas : l'accusé est
-    déjà validé, la tâche et la reprise du pont le comptent comme répliqué."""
-    from admission.api.identity_emitter import _send_student_badge_assertion
-    try:
-        _send_student_badge_assertion(applicant_name)
-    except requests.RequestException:
-        frappe.logger("bridge").warning(
-            f"Badge student différé pour {applicant_name} (reprise horaire) : {frappe.get_traceback()}"
-        )
-    except Exception:
-        frappe.db.rollback()
-        frappe.log_error(title=f"Badge student après l'accusé : dossier {applicant_name}")
-        log_event("student_badge", "failed_after_ack", dossier_id=applicant_name, level="error",
-                  alert_type="student_badge")
-        frappe.db.commit()
+def _apres_accuse(applicant_name, *, badge=True):
+    """Après l'accusé, dans la même tâche : le badge `student` (ADM-2, mode allumé), puis le
+    double contrôle UF si l'INS l'a différé (revue de code A5 : person_id est alors résolu).
+    Un échec du badge ne défait pas l'accusé : il est marqué sur le dossier
+    (`student_badge_error`) et journalisé par l'émetteur ; la reprise horaire des badges le
+    renvoie. Toute autre erreur (revue de code L3-a, A6) est annulée, tracée en Error Log, et ne
+    remonte pas : l'accusé est déjà validé, la tâche et la reprise du pont le comptent comme
+    répliqué."""
+    if badge:
+        from admission.api.identity_emitter import _send_student_badge_assertion
+        try:
+            _send_student_badge_assertion(applicant_name)
+        except requests.RequestException:
+            frappe.logger("bridge").warning(
+                f"Badge student différé pour {applicant_name} (reprise horaire) : {frappe.get_traceback()}"
+            )
+        except Exception:
+            frappe.db.rollback()
+            frappe.log_error(title=f"Badge student après l'accusé : dossier {applicant_name}")
+            log_event("student_badge", "failed_after_ack", dossier_id=applicant_name, level="error",
+                      alert_type="student_badge")
+            frappe.db.commit()
+    if frappe.db.get_value("Admission Applicant", applicant_name, "ins_deferred_to_ack") == 1:
+        try:
+            enqueue_double_check(applicant_name)
+        except Exception:
+            frappe.logger("bridge").warning(
+                f"Double-check enqueue failed for {applicant_name}: {frappe.get_traceback()}"
+            )
 
 
 def enqueue_double_check(applicant_name):

@@ -14,7 +14,6 @@ import unicodedata
 import frappe
 from frappe.utils import now_datetime, add_days, getdate, nowdate
 
-from admission.api._config import identity_emitter_enabled  # L3-a (E3) : courriel à l'INS ou à l'accusé
 from admission.api._log import log_event
 from admission.api.public import (
     _apply_exclusivity_local,
@@ -1460,8 +1459,9 @@ def enroll(dossier_id=None):
     Student, IntegrationLog fee sync, StudentFee UF + C5.
 
     Le courriel de félicitations : réglage `identity_emitter_enabled` éteint (défaut), il part
-    ici, sans numéro ; allumé, il part à l'accusé du pont, avec le matricule (L3-a, Q-M-5 :
-    `bridge._accuser`), même plus tard si le campus était coupé.
+    ici, sans numéro ; allumé au moment de l'INS, le dossier est marqué `ins_deferred_to_ack`
+    et le courriel part à l'accusé du pont, avec le matricule (L3-a, Q-M-5 : `bridge._accuser`),
+    même plus tard si le campus était coupé, même si le réglage a changé entre-temps.
     """
     frappe.only_for(DIR_UP)
     if not dossier_id or not frappe.db.exists("Admission Applicant", dossier_id):
@@ -1485,8 +1485,9 @@ def enroll(dossier_id=None):
     applicant.save(ignore_permissions=True)  # gates re-vérifiées + on_update → pont/double-check
     # LOT M (M4) : mail « inscription confirmée » (jalon final du parcours candidat).
     # Éteint : student_id inconnu ici (créé en asynchrone côté campus). Allumé (L3-a) : le
-    # pont l'enverra avec le matricule, à l'accusé.
-    if not identity_emitter_enabled():
+    # contrôleur a marqué l'INS différée (`ins_deferred_to_ack`) ; le pont l'enverra avec le
+    # matricule, à l'accusé, même si le réglage a changé entre-temps (revue de code, A3).
+    if getattr(applicant, "ins_deferred_to_ack", 0) != 1:
         send_enrolled(applicant)
     log_event("enroll", "success", dossier_id=applicant.name)
     return _ok({"dossier_id": applicant.name, "status": "INS"})

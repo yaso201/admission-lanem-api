@@ -70,8 +70,13 @@ class Campus:
         raise AssertionError(f"appel inattendu : {url}")
 
 
-def _dossier(person_id="PERS-00042", **kw):
-    """Un dossier INS (posé en base, sans passer la transition : le pont est appelé directement)."""
+def _dossier(person_id="PERS-00042", differe=None, **kw):
+    """Un dossier INS (posé en base, sans passer la transition : le pont est appelé directement).
+    `differe` : l'INS a différé courriel et double contrôle à l'accusé (`ins_deferred_to_ack`) ;
+    par défaut, comme le contrôleur, selon le réglage du moment."""
+    if differe is None:
+        from admission.api._config import identity_emitter_enabled
+        differe = identity_emitter_enabled()
     doc = frappe.get_doc({
         "doctype": "Admission Applicant", "status": "BRO",
         "first_name": "Ama", "last_name": "Koffi",
@@ -81,7 +86,9 @@ def _dossier(person_id="PERS-00042", **kw):
     })
     doc.insert(ignore_permissions=True, ignore_mandatory=True,
                set_name=f"L3A-ADM-{frappe.generate_hash(length=8)}")
-    frappe.db.set_value("Admission Applicant", doc.name, "status", "INS", update_modified=False)
+    frappe.db.set_value("Admission Applicant", doc.name,
+                        {"status": "INS", "ins_deferred_to_ack": 1 if differe else 0},
+                        update_modified=False)
     return doc.name
 
 
@@ -97,6 +104,10 @@ class _Base(FrappeTestCase):
                       patch("admission.api.identity_emitter._get_campus_config", return_value=CFG)):
             cible.start()
             self.addCleanup(cible.stop)
+        # Le double contrôle UF n'est pas mis en file réelle ; le test voit s'il est demandé.
+        double = patch(f"{BRIDGE}.enqueue_double_check")
+        self.double_controle = double.start()
+        self.addCleanup(double.stop)
 
     def _mode(self, allume):
         """Le réglage réel du site, posé le temps du test."""
@@ -130,6 +141,21 @@ class TestL3APontEteint(_Base):
         self.assertFalse(_champ(nom, "student_matricule"))
         self.assertEqual(campus.badges, [])                        # ni badge
         courriel.assert_not_called()                               # ni courriel à l'accusé
+        self.double_controle.assert_not_called()                   # il est parti à l'INS
+
+    def test_eteint_une_ins_faite_allume_recoit_a_l_accuse_ce_qu_elle_a_differe(self):
+        """Revue de code (A3, A5) : INS faite réglage allumé, réglage éteint depuis — l'accusé
+        envoie le courriel différé (avec le matricule reçu) et le double contrôle, pas de badge."""
+        nom = _dossier(differe=True)
+        campus = Campus(accuse=lambda d: _accuse(d))
+        resultat, courriel = self._envoyer(nom, campus)
+        self.assertEqual(resultat["message"]["student"], MAT)
+        self.assertEqual(_champ(nom, "bridge_notified"), 1)
+        self.assertEqual(_champ(nom, "student_matricule"), MAT)
+        courriel.assert_called_once()
+        self.assertIn("E26 11 0042 4", courriel.call_args.kwargs["message"])
+        self.double_controle.assert_called_once_with(nom)
+        self.assertEqual(campus.badges, [])
 
     def test_eteint_un_matricule_recu_est_garde(self):
         nom = _dossier()
@@ -189,6 +215,20 @@ class TestL3APontAllume(_Base):
         self.assertEqual(len(campus.badges), 1)
         self.assertIn(f"admission:add_student:{nom}", campus.badges[0]["payload"])
         self.assertEqual(_champ(nom, "student_badge_asserted"), 1)
+        # Et le double contrôle UF, différé de l'INS à l'accusé (revue de code, A5).
+        self.double_controle.assert_called_once_with(nom)
+
+    def test_allume_une_ins_faite_eteint_n_a_ni_second_courriel_ni_second_double_controle(self):
+        """Revue de code (A3) : INS faite réglage éteint (courriel et double contrôle partis à
+        l'INS), réglage allumé depuis — l'accusé pose le matricule et le badge, rien d'autre."""
+        nom = _dossier(differe=False)
+        campus = Campus(accuse=lambda d: _accuse(d))
+        resultat, courriel = self._envoyer(nom, campus)
+        self.assertEqual(resultat["message"]["student"], MAT)
+        self.assertEqual(_champ(nom, "bridge_notified"), 1)
+        courriel.assert_not_called()
+        self.double_controle.assert_not_called()
+        self.assertEqual(len(campus.badges), 1)
 
     def test_allume_le_rejeu_ne_renvoie_ni_courriel_ni_badge(self):
         nom = _dossier()
@@ -269,7 +309,7 @@ class TestL3APontDeuxTaches(FrappeTestCase):
     seul courriel, un seul badge."""
 
     def test_deux_taches_un_seul_courriel_un_seul_badge(self):
-        nom = _dossier()
+        nom = _dossier(differe=True)   # INS faite réglage allumé
         frappe.db.commit()
         site, sites_path = frappe.local.site, frappe.local.sites_path
         depart, resultats, erreurs, courriels = threading.Barrier(2), [], [], []
@@ -288,6 +328,7 @@ class TestL3APontDeuxTaches(FrappeTestCase):
 
         try:
             with patch(f"{BRIDGE}.identity_emitter_enabled", return_value=True), \
+                 patch(f"{BRIDGE}.enqueue_double_check") as double_controle, \
                  patch(f"{BRIDGE}._get_campus_config", return_value=CFG), \
                  patch("admission.api.identity_emitter._get_campus_config", return_value=CFG), \
                  patch("requests.post", new=campus), \
@@ -305,6 +346,7 @@ class TestL3APontDeuxTaches(FrappeTestCase):
                              ["accuse", "already_notified"], resultats)
             self.assertEqual(courriels, [MAT])                     # un seul courriel
             self.assertEqual(len(campus.badges), 1)                # un seul badge
+            double_controle.assert_called_once_with(nom)           # un seul double contrôle
             self.assertEqual(_champ(nom, "bridge_notified"), 1)
             self.assertEqual(_champ(nom, "bridge_attempts"), 1)
             self.assertEqual(_champ(nom, "student_matricule"), MAT)
@@ -375,16 +417,29 @@ class TestL3AMatriculeAffiche(TestCase):
 
 
 class TestL3AEnrollCourriel(TestCase):
-    """`staff.enroll` : éteint, le courriel part à l'INS ; allumé, il attend l'accusé du pont."""
+    """`staff.enroll` : éteint, le courriel part à l'INS ; allumé, le contrôleur marque l'INS
+    différée (`ins_deferred_to_ack`) et le courriel attend l'accusé du pont (revue de code, A3)."""
 
     def _enroll(self, allume):
         app = MagicMock()
-        app.name, app.status = "CAN-2026-00001", "ACC"
+        app.name, app.status, app.ins_deferred_to_ack = "CAN-2026-00001", "ACC", 0
+
+        def enregistrer(**_):   # le contrôleur, à la transition INS
+            from admission.admission.doctype.admission_applicant.admission_applicant import (
+                AdmissionApplicant,
+            )
+            ancien = MagicMock()
+            ancien.status = "ACC"
+            app.get_doc_before_save.return_value = ancien
+            app.bac_profile, app.validated_scholarships = "", "[]"
+            with patch("admission.api._config.identity_emitter_enabled", return_value=allume):
+                AdmissionApplicant.validate(app)
+
+        app.save.side_effect = enregistrer
         with patch(f"{STAFF}.frappe") as mf, \
              patch(f"{STAFF}._ok", side_effect=lambda d: {"ok": True, "data": d}), \
              patch("admission.api.public._check_enrollment_fee_paid"), \
              patch("admission.api.legal._require_consent_record"), \
-             patch(f"{STAFF}.identity_emitter_enabled", return_value=allume), \
              patch(f"{STAFF}.send_enrolled") as courriel, patch(f"{STAFF}.log_event"):
             mf.db.exists.return_value = True
             mf.get_doc.return_value = app
@@ -392,6 +447,7 @@ class TestL3AEnrollCourriel(TestCase):
             res = enroll(dossier_id=app.name)
         self.assertEqual(res["data"]["status"], "INS")
         app.save.assert_called_once_with(ignore_permissions=True)
+        self.assertEqual(app.ins_deferred_to_ack, 1 if allume else 0)
         return courriel
 
     def test_eteint_le_courriel_part_a_l_ins(self):
@@ -399,3 +455,25 @@ class TestL3AEnrollCourriel(TestCase):
 
     def test_allume_le_courriel_attend_l_accuse(self):
         self._enroll(allume=True).assert_not_called()
+
+
+class TestL3ADoubleControleDiffere(TestCase):
+    """Revue de code (A5) : une INS différée ne met pas le double contrôle UF en file à l'INS
+    (person_id peut manquer) ; il part après l'accusé du pont. INS éteinte : à l'INS, comme
+    aujourd'hui."""
+
+    def _declencher(self, differe):
+        from admission.admission.doctype.admission_applicant.admission_applicant import (
+            AdmissionApplicant,
+        )
+        doc = MagicMock()
+        doc.name, doc.ins_deferred_to_ack = "CAN-2026-00001", differe
+        with patch(f"{BRIDGE}.enqueue_double_check") as file_:
+            AdmissionApplicant._trigger_double_check(doc)
+        return file_
+
+    def test_ins_eteinte_le_double_controle_part_a_l_ins(self):
+        self._declencher(0).assert_called_once_with("CAN-2026-00001")
+
+    def test_ins_differee_le_double_controle_attend_l_accuse(self):
+        self._declencher(1).assert_not_called()
