@@ -89,10 +89,11 @@ def _dossier(email, otp=1, anonymized=0, person_id=None, frais=()):
     frappe.db.set_value("Admission Applicant", doc.name,
                         {"otp_verified": otp, "anonymized": anonymized},
                         update_modified=False)
-    for fee_pid in frais:
+    # (applicant, fee_type) est unique : chaque frais du dossier prend un type distinct.
+    for fee_type, fee_pid in zip(("application", "enrollment", "competition"), frais):
         fee = frappe.get_doc({
             "doctype": "Applicant Fee", "applicant": doc.name,
-            "fee_type": "application", "amount_xof": 5000, "status": "Paid",
+            "fee_type": fee_type, "amount_xof": 5000, "status": "Paid",
             "person_id": fee_pid,
         })
         fee.insert(ignore_permissions=True, ignore_mandatory=True)
