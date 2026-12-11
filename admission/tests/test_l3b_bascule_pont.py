@@ -285,43 +285,40 @@ class TestL3BMigrationABlanc(_Base):
 
 
 class TestL3BRepriseInsSansAccuse(_Base):
-    def _ins(self, bridge_notified, differe=0, anonymized=0, erreur=None):
+    def _ins(self, bridge_notified=0, differe=0, anonymized=0, erreur=None):
+        # `bridge_notified` est un Check NOT NULL (défaut 0) : le cas NULL n'existe pas
+        # dans ce schéma — « sans accusé » = 0, constaté par ce harnais le 11/12.
         nom = _dossier(f"l3b-{frappe.generate_hash(length=8)}@test.invalid",
                        otp=1, anonymized=anonymized, person_id="PERS-00042")
-        valeurs = {"status": "INS", "ins_deferred_to_ack": differe}
-        if bridge_notified is not None:
-            valeurs["bridge_notified"] = bridge_notified
+        valeurs = {"status": "INS", "ins_deferred_to_ack": differe,
+                   "bridge_notified": bridge_notified}
         if erreur:
             valeurs["bridge_last_error"] = erreur
         frappe.db.set_value("Admission Applicant", nom, valeurs, update_modified=False)
-        if bridge_notified is None:
-            frappe.db.sql("UPDATE `tabAdmission Applicant` SET bridge_notified = NULL "
-                          "WHERE name = %s", (nom,))
         return nom
 
     def test_selection_et_remise_a_zero_un_a_un(self):
-        nul = self._ins(None, erreur="réseau: simulée")
+        marque = self._ins(0, erreur="réseau: simulée")
         zero = self._ins(0)
         acquitte = self._ins(1)
         anonyme = self._ins(0, anonymized=1)
         comptes = bp.reprendre_ins_sans_accuse(a_blanc=0)
         self.assertEqual((comptes["ins_sans_accuse"], comptes["remis_a_zero"]), (2, 2))
-        for nom in (nul, zero):
+        for nom in (marque, zero):
             self.assertEqual(frappe.db.get_value("Admission Applicant", nom, "bridge_notified"), 0)
             self.assertIsNone(frappe.db.get_value("Admission Applicant", nom, "bridge_last_error"))
         self.assertEqual(frappe.db.get_value("Admission Applicant", acquitte, "bridge_notified"), 1)
         # C7/Q5 : jamais posé — pas de second courriel à l'accusé de la reprise.
-        for nom in (nul, zero, acquitte, anonyme):
+        for nom in (marque, zero, acquitte, anonyme):
             self.assertEqual(frappe.db.get_value("Admission Applicant", nom,
                                                  "ins_deferred_to_ack"), 0)
 
     def test_a_blanc_compte_sans_ecrire(self):
-        nom = self._ins(None, differe=1, erreur="réseau: simulée")
+        nom = self._ins(0, differe=1, erreur="réseau: simulée")
         comptes = bp.reprendre_ins_sans_accuse(a_blanc=1)
         self.assertEqual(comptes["ins_sans_accuse"], 1)
         self.assertEqual(comptes["differes_a_l_accuse"], 1)
         self.assertEqual(comptes["remis_a_zero"], 0)
-        self.assertIsNone(frappe.db.get_value("Admission Applicant", nom, "bridge_notified"))
         self.assertEqual(frappe.db.get_value("Admission Applicant", nom, "bridge_last_error"),
                          "réseau: simulée")
 
