@@ -362,3 +362,33 @@ class TestL3BPoserCanal(FrappeTestCase):
                 bp.poser_canal("https://campus-rec.test.invalid", chemin + ".absent")
         pose.assert_not_called()
         self.assertTrue(os.path.exists(chemin))
+
+
+class TestL3BQ2TachesEteintes(FrappeTestCase):
+    """Q2 (MANDAT-19) : level_sync et catalogue_sync n'ont plus de ligne planifiée.
+
+    Leurs cibles campus n'existent pas (D-ADM-CATALOGUE-SYNC-ABSENT-01) ; elles
+    restent des modules exécutables mais aucun scheduler ne doit les porter avant L7.
+    """
+
+    ETEINTES = (
+        "admission.api.level_sync.sync_levels",
+        "admission.api.catalogue_sync.sync_catalogue",
+    )
+
+    def test_aucune_entree_scheduler_pour_les_taches_eteintes(self):
+        from admission import hooks
+
+        planifiees = [
+            job
+            for jobs in hooks.scheduler_events.values()
+            for job in jobs
+        ]
+        for tache in self.ETEINTES:
+            self.assertNotIn(tache, planifiees)
+
+    def test_gate_recette_ne_les_exige_plus(self):
+        from admission.api.recette_check import SCHEDULER_JOBS
+
+        for tache in self.ETEINTES:
+            self.assertNotIn(tache, SCHEDULER_JOBS)

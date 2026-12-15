@@ -23,7 +23,8 @@ STAFF_ROLES = ("Admission Administratif", "Admission Responsable", "Admission Di
 SCHEDULER_JOBS = (  # hooks.py scheduler_events.daily — garde anti-dérive
     "admission.api.fee_catalog_sync.sync_fee_catalog",
     "admission.api.scholarship_sync.sync_scholarship_catalog",
-    "admission.api.level_sync.sync_levels",
+    # Q2 (MANDAT-19) : level_sync et catalogue_sync éteintes jusqu'à L7 — retirées de
+    # hooks.py dans le même commit (le test d'égalité tient les deux listes).
     "admission.api.retention.scheduled_retention_run",
     "admission.api.notify_uf.redrive_uf_notifications",
     "admission.api.public.expire_stale_online_pending",
@@ -31,9 +32,8 @@ SCHEDULER_JOBS = (  # hooks.py scheduler_events.daily — garde anti-dérive
     "admission.api.retention.notify_expiring_drafts",
     "admission.api.bridge.redrive_bridge_notifications",  # LOT P4 (avec l'alerte quotidienne)
     "admission.api.alerting.send_daily_digest",  # OBS-2 : digest opérationnel quotidien
-    # TEST-HYGIENE (D-SCHEDULER-DRIFT) : 2 jobs qui TOURNAIENT déjà mais absents de la liste —
-    # le gate anti-drift était aveugle sur eux (il ne vérifiait que 10/12).
-    "admission.api.catalogue_sync.sync_catalogue",
+    # TEST-HYGIENE (D-SCHEDULER-DRIFT) : job qui TOURNAIT déjà mais absent de la liste —
+    # le gate anti-drift était aveugle sur lui (catalogue_sync, l'autre, est éteinte : Q2).
     "admission.api.notifications.send_pieces_reminders",
     # SESSIONS-AUTO-FERMETURE : fermeture quotidienne des sessions échues.
     "admission.api.sessions.close_expired_sessions",
