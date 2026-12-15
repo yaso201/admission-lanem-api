@@ -347,11 +347,25 @@ class TestL3BPoserCanal(FrappeTestCase):
 
     def test_refus_adresse_non_https(self):
         chemin = self._fichier("j" * 40)
-        with patch("frappe.installer.update_site_config") as pose:
-            with self.assertRaises(frappe.ValidationError):
-                bp.poser_canal("http://campus-rec.test.invalid", chemin)
+        with patch.dict(frappe.conf, {"developer_mode": 0}):
+            with patch("frappe.installer.update_site_config") as pose:
+                with self.assertRaises(frappe.ValidationError):
+                    bp.poser_canal("http://campus-rec.test.invalid", chemin)
         pose.assert_not_called()
         self.assertTrue(os.path.exists(chemin))  # rien posé, rien détruit
+
+    def test_http_accepte_sous_developer_mode_seulement(self):
+        # Le banc E1 parle en HTTP sur la boucle locale (ADM-DEBT-55) : http passe
+        # sous developer_mode, avec le même ordre des clés ; jamais sans.
+        chemin = self._fichier("j" * 40)
+        with patch.dict(frappe.conf, {"developer_mode": 1}):
+            with patch("frappe.installer.update_site_config") as pose:
+                sortie = bp.poser_canal("http://127.0.0.1:8012/", chemin)
+        self.assertEqual(pose.call_args_list,
+                         [call("campus_base_url", "http://127.0.0.1:8012"),
+                          call("campus_api_token", "j" * 40)])
+        self.assertFalse(os.path.exists(chemin))
+        self.assertEqual(sortie["jeton_longueur"], 40)
 
     def test_refus_jeton_trop_court_ou_fichier_absent(self):
         chemin = self._fichier("court")

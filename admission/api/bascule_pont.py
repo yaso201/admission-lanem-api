@@ -83,9 +83,18 @@ def poser_canal(url, fichier_jeton):
     inerte : une adresse sans jeton ne réveille rien, C25/C1). Le jeton est lu du
     fichier du serveur (né en G-19-4, mode 600), jamais d'un argument ; le fichier est
     détruit après la pose. N'affiche que la longueur du jeton ; ne lit ni n'affiche
-    jamais l'adresse remplacée (Q8)."""
-    if not isinstance(url, str) or not url.lower().startswith("https://"):
+    jamais l'adresse remplacée (Q8).
+
+    `http://` n'est accepté que sous `developer_mode` (le banc E1 parle en HTTP sur la
+    boucle locale, ADM-DEBT-55 — même règle que la gate PII DAT-2, que developer_mode
+    neutralise) ; partout ailleurs, https est exigé."""
+    if not isinstance(url, str):
         raise frappe.ValidationError("poser_canal : l'adresse du campus doit commencer par https://.")
+    adresse = url.lower()
+    if not adresse.startswith("https://"):
+        if not (adresse.startswith("http://") and frappe.conf.get("developer_mode")):
+            raise frappe.ValidationError("poser_canal : l'adresse du campus doit commencer par https:// "
+                                         "(http:// n'est accepté que sous developer_mode, sur le banc).")
     url = url.rstrip("/")
 
     chemin = os.path.expanduser(fichier_jeton)
