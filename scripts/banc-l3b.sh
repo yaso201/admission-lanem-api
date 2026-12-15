@@ -31,7 +31,11 @@ TIME_ZONE=Africa/Porto-Novo
 APP=admission
 JOURNAUX="$ROOT/journaux/l3b"
 mkdir -p "$JOURNAUX"
-LOG="$JOURNAUX/banc-l3b-${1:-usage}-$(date +%Y%m%d-%H%M%S).log"
+# Revue du 15/12 : l'action est assainie AVANT de composer le nom du journal — un argument portant « / »
+# ferait échouer le tee ou écrirait sous un sous-chemin de JOURNAUX.
+ACTION="${1:-usage}"
+case "$ACTION" in creer|servir|etat) ;; *) ACTION=usage ;; esac
+LOG="$JOURNAUX/banc-l3b-$ACTION-$(date +%Y%m%d-%H%M%S).log"
 exec > >(tee -a "$LOG") 2>&1
 
 step() { printf '== %s — %s\n' "$(date +%H:%M:%S)" "$*"; }

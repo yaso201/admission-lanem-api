@@ -22,6 +22,11 @@ import sys
 import frappe
 
 SITE = sys.argv[1]
+# Revue du 15/12 : garde PROPRE au semeur — lancé hors jouer-pont.sh avec un autre site (la production,
+# un banc gelé), il n'écrit rien. Seuls les sites du jeu sont acceptés.
+if "/" in SITE or ".." in SITE or " " in SITE or not (SITE == "admission-l3b" or SITE.startswith("admission-pont")
+                                                      or SITE.startswith("admission-l3b-")):
+    sys.exit(f"ARRÊT : site refusé pour le semeur : {SITE} (admission-l3b ou admission-pont*)")
 frappe.init(site=SITE)
 frappe.connect()
 frappe.set_user("Administrator")

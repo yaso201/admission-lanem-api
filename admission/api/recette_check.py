@@ -328,15 +328,21 @@ def _check_identity_reachable():
     import requests
 
     from admission.api.identity_emitter import IDENTITY_ROUTE
+    url = config["url"].rstrip("/")
+    # Revue du 15/12 : jamais le jeton vers une adresse en clair — refus AVANT l'envoi, hors developer_mode.
+    if not url.startswith("https://") and not frappe.conf.get("developer_mode"):
+        return FAIL, "campus_base_url hors https hors developer_mode — la sonde n'envoie pas le jeton"
     try:
         resp = requests.post(
-            config["url"].rstrip("/") + IDENTITY_ROUTE,
+            url + IDENTITY_ROUTE,
             json={"payload": "{}"},
             headers={"Content-Type": "application/json", "X-API-Key": config["token"]},
             timeout=8,
         )
     except requests.RequestException as exc:
-        return FAIL, f"campus injoignable : {exc}"
+        # Revue du 15/12 (C20) : le texte d'une exception requests porte l'hôte et l'URL —
+        # seul le TYPE sort, la sortie de la sonde reste collable sans fuite.
+        return FAIL, f"campus injoignable ({type(exc).__name__} — adresse masquée, C20)"
     if resp.status_code == 401:
         return FAIL, "jeton refusé (HTTP 401) — vérifier le client External API Client"
     try:
@@ -344,6 +350,8 @@ def _check_identity_reachable():
     except ValueError:
         return FAIL, (f"réponse non-JSON (HTTP {resp.status_code}) — page interposée "
                       "(Access ?) sur le chemin de l'identité")
+    if not isinstance(msg, dict):   # revue du 15/12 : une page texte rendrait un AttributeError illisible
+        msg = {}
     erreur = str(msg.get("error") or "")
     if resp.status_code == 403:
         if "scope" in erreur:

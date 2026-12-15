@@ -168,6 +168,16 @@ def migrer_identites_forgees(a_blanc=1):
             raise frappe.ValidationError(
                 "migration refusée : allow_local_person_resolution est encore posé — "
                 "le retirer d'abord (G-19-5), sinon les dépôts continuent de forger.")
+        # Revue du 15/12 : la reprise horaire (redrive_identity_assertions) sélectionne exactement
+        # les dossiers que ce geste vide (person_id vide, otp_verified=1, sans erreur) ; ordonnanceur
+        # actif, elle réenfilerait chaque dossier en job séparé pendant la migration ou après un arrêt
+        # au milieu d'un groupe — deux assertions de la même adresse sans indice DEC-323, double
+        # création possible au campus (C5). Le geste exige donc l'ordonnanceur coupé.
+        from frappe.utils.scheduler import is_scheduler_disabled
+        if not is_scheduler_disabled(verbose=False):
+            raise frappe.ValidationError(
+                "migration refusée : l'ordonnanceur tourne — le couper le temps du geste "
+                "(la reprise horaire réenfilerait les dossiers vidés : double création possible, C5).")
 
     groupes = _groupes_forges()
     comptes = {

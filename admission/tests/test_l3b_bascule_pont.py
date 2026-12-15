@@ -110,7 +110,10 @@ class _Base(FrappeTestCase):
         for cible in (patch.object(frappe.db, "commit"),
                       patch(f"{BP}._get_campus_config", return_value=CFG),
                       patch("admission.api.identity_emitter._get_campus_config", return_value=CFG),
-                      patch(f"{BP}._PAS_S", 0)):
+                      patch(f"{BP}._PAS_S", 0),
+                      # Revue du 15/12 : la 4e garde du geste réel (ordonnanceur coupé) figée à
+                      # « coupé » ici, pour que les tests ne dépendent pas de l'état du site.
+                      patch("frappe.utils.scheduler.is_scheduler_disabled", return_value=True)):
             cible.start()
             self.addCleanup(cible.stop)
         conf = patch.dict(frappe.local.conf, {})
@@ -272,7 +275,7 @@ class TestL3BMigrationABlanc(_Base):
             self.assertEqual(blanc[cle], reel[cle], f"compte {cle} différent du réel")
         self.assertEqual(_champ(non_verifie, "person_id"), "")
 
-    def test_le_geste_reel_a_trois_gardes(self):
+    def test_le_geste_reel_a_quatre_gardes(self):
         with patch.dict(frappe.local.conf, {"identity_emitter_enabled": 0}):
             with self.assertRaises(frappe.ValidationError):
                 bp.migrer_identites_forgees(a_blanc=0)
@@ -283,6 +286,12 @@ class TestL3BMigrationABlanc(_Base):
         with patch(f"{BP}._get_campus_config", return_value=None):
             with self.assertRaises(frappe.ValidationError):
                 bp.migrer_identites_forgees(a_blanc=0)
+        # Revue du 15/12 : ordonnanceur ACTIF → refus (la reprise horaire réenfilerait les
+        # dossiers vidés pendant la migration : double création possible au campus, C5).
+        with patch("frappe.utils.scheduler.is_scheduler_disabled", return_value=False):
+            with self.assertRaises(frappe.ValidationError):
+                bp.migrer_identites_forgees(a_blanc=0)
+            bp.migrer_identites_forgees(a_blanc=1)  # l'essai à blanc, lui, passe
 
 
 class TestL3BRepriseInsSansAccuse(_Base):

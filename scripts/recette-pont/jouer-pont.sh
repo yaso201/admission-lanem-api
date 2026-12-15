@@ -8,7 +8,8 @@
 #   jouer-pont.sh rejouer      l'idempotence : enroll rejoué + reprise du pont — les comptes ne bougent pas
 #   jouer-pont.sh retour       le retour arrière : réglage à 0, les comptes
 #   jouer-pont.sh etat         les comptes seuls
-#   jouer-pont.sh purger       retire les dossiers E8- et leurs pièces (banc et bench de test seulement)
+#   jouer-pont.sh purger       retire les dossiers E8-, leurs pièces et la session SES-PONT-E8
+#                              (sites du jeu seulement : admission-l3b et admission-pont*, serveur compris)
 #   jouer-pont.sh tout         tout, dans l'ordre, au journal
 #
 # Préconditions : le site est allumé (identity_emitter_enabled, adresse et jeton posés par poser_canal),
@@ -30,8 +31,10 @@ mkdir -p "$JOURNAUX"
 step() { printf '== %s — %s\n' "$(date +%H:%M:%S)" "$*"; }
 die()  { printf 'ARRÊT : %s\n' "$*" >&2; exit 1; }
 [ "$(id -un)" != frappe ] || die "jamais sous le compte frappe (PC1D)"
-[ -d "$BENCH/sites/$SITE" ] || die "site $SITE absent sous $BENCH"
+# Revue du 15/12 : dans un case, admission-pont* matche aussi « / » — la garde de chemin d'abord.
+case "$SITE" in */*|*..*|*' '*) die "nom de site invalide : $SITE" ;; esac
 case "$SITE" in admission-l3b|admission-pont*) : ;; *) die "site refusé : $SITE (admission-l3b ou admission-pont*)";; esac
+[ -d "$BENCH/sites/$SITE" ] || die "site $SITE absent sous $BENCH"
 
 py_site() { (cd "$BENCH/sites" && "$BENCH/env/bin/python" - "$SITE" "$@"); }
 bench_site() { (cd "$BENCH" && bench --site "$SITE" "$@"); }
@@ -162,8 +165,13 @@ frappe.db.sql("delete p from `tabApplicant Fee Payment` p where p.applicant like
 frappe.db.sql("delete c from `tabAdmission Consent Record` c where c.applicant like 'E8-%'")
 frappe.db.sql("delete f from `tabApplicant Fee` f where f.applicant like 'E8-%'")
 frappe.db.sql("delete from `tabAdmission Applicant` where name like 'E8-%'")
+# Revue du 15/12 : la session du jeu part avec ses dossiers — rien du jeu ne reste sur le site.
+session = frappe.db.exists("Admission Session", "SES-PONT-E8")
+if session:
+    frappe.delete_doc("Admission Session", "SES-PONT-E8", ignore_permissions=True, force=True)
 frappe.db.commit()
-print(f"   purgé : {avant} dossiers E8- (et leurs frais, paiements, consentements) ; "
+print(f"   purgé : {avant} dossiers E8- (frais, paiements, consentements) ; "
+      f"session SES-PONT-E8 : {'retirée' if session else 'absente'} ; "
       f"restants : {frappe.db.count('Admission Applicant', {'name': ['like', 'E8-%']})}")
 frappe.destroy()
 PY

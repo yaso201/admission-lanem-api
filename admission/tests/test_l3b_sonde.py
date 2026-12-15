@@ -94,6 +94,34 @@ class TestSondeIdentite(TestCase):
         self.assertEqual(status, "FAIL")
         self.assertIn("injoignable", detail)
 
+    def test_campus_injoignable_ne_fuit_pas_l_adresse(self):
+        # Revue du 15/12 (C20) : le texte réel d'une exception requests porte l'hôte et
+        # l'URL — seul le TYPE doit sortir, la sortie de la sonde se colle sans fuite.
+        import requests
+        exc = requests.ConnectionError(
+            "HTTPSConnectionPool(host='campus-rec.test.invalid', port=443): "
+            "Max retries exceeded with url: /api/method/x")
+        status, detail = self._sonde(exc=exc)
+        self.assertEqual(status, "FAIL")
+        self.assertNotIn("campus-rec", detail)
+        self.assertNotIn("HTTPSConnectionPool", detail)
+        self.assertIn("ConnectionError", detail)
+
+    def test_adresse_en_clair_refusee_avant_l_envoi(self):
+        # Revue du 15/12 : hors developer_mode, la sonde n'envoie JAMAIS le jeton vers
+        # une adresse http — refus avant requests.post.
+        from admission.api.recette_check import _check_identity_reachable
+        config = {"url": "http://campus-rec.test.invalid", "token": "T" * 40}
+        with patch(f"{RC}.frappe") as mf, \
+                patch("admission.api._config._get_campus_config", return_value=config), \
+                patch("requests.post") as post:
+            mf.conf.get.return_value = None  # developer_mode éteint
+            status, detail = _check_identity_reachable()
+        self.assertEqual(status, "FAIL")
+        self.assertIn("https", detail)
+        self.assertNotIn("campus-rec", detail)
+        post.assert_not_called()
+
     def test_config_absente(self):
         self.assertEqual(self._sonde(config=None)[0], "FAIL")
 
