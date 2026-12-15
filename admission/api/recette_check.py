@@ -62,13 +62,16 @@ def _check_secret(key, why):
 
 
 def _check_url(key, why, required=True):
+    # C20 (MANDAT-19) : la valeur de l'adresse n'est JAMAIS affichée (présence et
+    # transport seulement) — la sortie de la sonde doit pouvoir se coller sans fuite.
     def check():
         url = frappe.conf.get(key)
         if not url:
             return (FAIL if required else WARN), f"site_config `{key}` absent — {why}"
         if not _https(url):
-            return FAIL, f"`{key}` = {url} : http en clair (gate PII DAT-2 bloquera hors developer_mode)"
-        return PASS, url
+            return FAIL, (f"`{key}` posée mais PAS en https — gate PII DAT-2 bloquera "
+                          "hors developer_mode (valeur non affichée)")
+        return PASS, "posée, en https (valeur non affichée)"
     return check
 
 
@@ -308,6 +311,71 @@ def _check_bridge_reachable():
     return FAIL, f"HTTP {resp.status_code} inattendu"
 
 
+def _check_identity_reachable():
+    """MANDAT-19 (Q1) — sonde AUTHENTIFIÉE du chemin de l'identité, sans effet.
+
+    INT-bridge ne couvre que le pont INS ; or un refus 4xx sur le chemin de
+    l'identité (règle d'Access juste pour l'un, pas l'autre) marque chaque
+    assertion en ERREUR PERMANENTE, jamais rejouée. Une enveloppe vide passe la
+    clé puis le scope `identity_inbound`, et s'arrête à la garde d'autorité
+    (mono-source, 403 « Source … ») AVANT toute écriture : ce refus-là prouve le
+    canal. Les messages du campus discriminent : 401 = jeton ; 403 « scope » =
+    scope absent ; 403 « Source » = authentifié, refus d'autorité attendu."""
+    from admission.api._config import _get_campus_config
+    config = _get_campus_config()
+    if not config:
+        return FAIL, "campus_base_url/campus_api_token absents (voir SEC-campus / URL-campus)"
+    import requests
+
+    from admission.api.identity_emitter import IDENTITY_ROUTE
+    try:
+        resp = requests.post(
+            config["url"].rstrip("/") + IDENTITY_ROUTE,
+            json={"payload": "{}"},
+            headers={"Content-Type": "application/json", "X-API-Key": config["token"]},
+            timeout=8,
+        )
+    except requests.RequestException as exc:
+        return FAIL, f"campus injoignable : {exc}"
+    if resp.status_code == 401:
+        return FAIL, "jeton refusé (HTTP 401) — vérifier le client External API Client"
+    try:
+        msg = resp.json().get("message") or {}
+    except ValueError:
+        return FAIL, (f"réponse non-JSON (HTTP {resp.status_code}) — page interposée "
+                      "(Access ?) sur le chemin de l'identité")
+    erreur = str(msg.get("error") or "")
+    if resp.status_code == 403:
+        if "scope" in erreur:
+            return FAIL, "scope `identity_inbound` refusé (HTTP 403) — à poser sur le client External API Client"
+        if "Source" in erreur:
+            return PASS, "chemin de l'identité authentifié (refus d'autorité attendu, sans écriture)"
+    return WARN, f"réponse inattendue (HTTP {resp.status_code}) : {erreur[:120]}"
+
+
+def _check_pont_etat():
+    """MANDAT-19 (V4, Q6) — l'état du pont en COMPTES, jamais une valeur ni un nom.
+
+    Les forgés (`PERS-REC-`, dossiers et lignes de frais) disent où en est la
+    migration E3 ; « en revue » et « erreurs d'identité » sont les critères
+    d'arrêt (Q6, signe 5) et se résolvent à la main ; « INS sans accusé » est le
+    gisement de la reprise E4."""
+    from admission.api.bascule_pont import PREFIXE_FORGE
+    forge = ["like", PREFIXE_FORGE + "%"]
+    dossiers = frappe.db.count("Admission Applicant", {"person_id": forge})
+    frais = frappe.db.count("Applicant Fee", {"person_id": forge})
+    revue = frappe.db.count("Admission Applicant", {"person_review_queued": 1})
+    erreurs = frappe.db.count("Admission Applicant", {"identity_last_error": ["is", "set"]})
+    ins = frappe.db.count("Admission Applicant",
+                          {"status": "INS", "anonymized": ["!=", 1],
+                           "bridge_notified": ["!=", 1]})
+    detail = (f"forgés : {dossiers} dossier(s) + {frais} ligne(s) de frais ; en revue : {revue} ; "
+              f"erreurs d'identité : {erreurs} ; INS sans accusé : {ins}")
+    if revue or erreurs:
+        return WARN, detail + " — revue/erreur à résoudre à la main avant de poursuivre (Q6, signe 5)"
+    return PASS, detail
+
+
 def _check_retention_policy():
     # Les défauts code (90j BRO…) s'appliquent si le singleton est vide — WARN informatif.
     if not frappe.db.exists("DocType", "Admission Retention Policy"):
@@ -355,6 +423,8 @@ CHECKS = [
     ("DATA-levels", "Miroir niveaux couvre les sessions", _check_level_mirror),
     ("DATA-fees", "Catalogue des frais non vide", _check_fee_catalog),
     ("INT-bridge", "Pont INS authentifié (sonde sans effet)", _check_bridge_reachable),
+    ("INT-identity", "Chemin de l'identité authentifié (sonde sans effet)", _check_identity_reachable),
+    ("INT-pont-etat", "État du pont en comptes (forgés, revue, erreurs, INS)", _check_pont_etat),
     # ── Comptes / exploitation ──
     ("OPS-roles", "Rôles staff + utilisateurs actifs", _check_staff_roles),
     ("OPS-scheduler", "Scheduler actif + jobs câblés", _check_scheduler),
