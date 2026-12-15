@@ -556,14 +556,13 @@ def format_matricule(student_id):
 
 
 def send_enrolled(applicant, student_id=None):
-    """Félicitations inscription (ACC→INS). NON-BLOQUANT. `student_id` optionnel : réglage
-    `identity_emitter_enabled` éteint, il est inconnu à l'envoi (INS) ; allumé, c'est le
-    matricule que le campus renvoie à l'accusé du pont (L3-a, Q-M-5), affiché par groupes."""
+    """Félicitations inscription (ACC→INS). NON-BLOQUANT. Le courriel ne porte JAMAIS le
+    matricule (L3-b, Q5 tranchée à PC1B, X-Q5) : il parvient à l'étudiant avec ses accès, à
+    L7. `student_id` reste accepté (les appelants le passent à l'accusé du pont) et n'est
+    plus affiché ; `format_matricule` reste pour le back-office."""
     nom = _full_name(applicant)
     prog = _programme(applicant)
     meta = [("Étudiant", nom)]
-    if student_id:
-        meta.append(("N° étudiant", format_matricule(student_id), True))
     meta.append(("Programme", prog))
     campus_url = (frappe.conf.get("campus_student_portal_url") or "https://campus.lanem.bj").rstrip("/")
     html = render_candidate_email(
