@@ -153,7 +153,9 @@ class TestL3APontEteint(_Base):
         self.assertEqual(_champ(nom, "bridge_notified"), 1)
         self.assertEqual(_champ(nom, "student_matricule"), MAT)
         courriel.assert_called_once()
-        self.assertIn("E26 11 0042 4", courriel.call_args.kwargs["message"])
+        # X-T : le courriel différé confirme aussi sans le matricule (X-Q5) ; le matricule reçu
+        # reste au dossier (student_matricule, affirmé ci-dessus).
+        self.assertNotIn("E26 11 0042 4", courriel.call_args.kwargs["message"])
         self.double_controle.assert_called_once_with(nom)
         self.assertEqual(campus.badges, [])
 
@@ -206,11 +208,12 @@ class TestL3APontAllume(_Base):
         self.assertEqual(_champ(nom, "bridge_notified"), 1)
         self.assertIsNone(_champ(nom, "bridge_last_error"))
         self.assertEqual(_champ(nom, "student_matricule"), MAT)
-        # Le courriel de félicitations, une fois, avec le matricule (Q-M-5).
+        # Le courriel de félicitations, une fois — sans le matricule (X-Q5, X-T) : le matricule
+        # reste à l'accusé (resultat["message"]["student"]) et au dossier, affirmés ci-dessus.
         courriel.assert_called_once()
         envoi = courriel.call_args.kwargs
         self.assertEqual(envoi["subject"], "Votre inscription à LaNEM est confirmée")
-        self.assertIn("E26 11 0042 4", envoi["message"])          # D-MATRICULE-04 : par groupes
+        self.assertNotIn("E26 11 0042 4", envoi["message"])       # X-T : ni par groupes (D-MATRICULE-04)
         # Puis le badge student, dans la même tâche, après l'accusé (ADM-2).
         self.assertEqual(len(campus.badges), 1)
         self.assertIn(f"admission:add_student:{nom}", campus.badges[0]["payload"])

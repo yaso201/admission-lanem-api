@@ -167,9 +167,10 @@ scheduler_events = {
 	"daily": [
 		"admission.api.fee_catalog_sync.sync_fee_catalog",
 		"admission.api.scholarship_sync.sync_scholarship_catalog",
-		"admission.api.level_sync.sync_levels",
-		# Catalogue (campus = source de vérité ; dormant tant que campus non configuré).
-		"admission.api.catalogue_sync.sync_catalogue",
+		# Q2 (MANDAT-19, VERDICT-MANDAT-19-PC1 § 2) : catalogue_sync et level_sync ÉTEINTES
+		# jusqu'à L7 — leurs cibles campus n'existent pas (D-ADM-CATALOGUE-SYNC-ABSENT-01,
+		# échéance L7 : choisir un sens unique). Les modules restent (bench execute possible) ;
+		# le migrate efface leurs lignes planifiées (sync_jobs → clear_events).
 		"admission.api.retention.scheduled_retention_run",
 		"admission.api.notify_uf.redrive_uf_notifications",
 		"admission.api.public.expire_stale_online_pending",

@@ -183,7 +183,7 @@ class TestEnrolledAndPurgeNotice(TestCase):
             send_enrolled(_app(), student_id="STU-0042")
         kw = _sendmail_kwargs(mf)
         self.assertIn("https://campus.lanem.bj", kw["message"])
-        self.assertIn("STU-0042", kw["message"])
+        self.assertNotIn("STU-0042", kw["message"])  # X-T : le courriel confirme sans porter le matricule (X-Q5)
         self.assertIn("confirmée", kw["subject"])
 
     def test_purge_notice_days_left(self):
