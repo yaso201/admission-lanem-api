@@ -145,7 +145,8 @@ class TestL3APontEteint(_Base):
 
     def test_eteint_une_ins_faite_allume_recoit_a_l_accuse_ce_qu_elle_a_differe(self):
         """Revue de code (A3, A5) : INS faite réglage allumé, réglage éteint depuis — l'accusé
-        envoie le courriel différé (avec le matricule reçu) et le double contrôle, pas de badge."""
+        envoie le courriel différé (sans porter le matricule, X-Q5 ; le matricule reçu va au
+        dossier) et le double contrôle, pas de badge."""
         nom = _dossier(differe=True)
         campus = Campus(accuse=lambda d: _accuse(d))
         resultat, courriel = self._envoyer(nom, campus)
