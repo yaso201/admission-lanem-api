@@ -65,6 +65,23 @@ py() {  # du Python du bench, depuis sites/ ; arguments : $SITE puis les siens
 }
 
 prealables() {
+  # Le bouchon supervisorctl de L2 (installer-recette.sh, L2/BENCH-SITES.md ligne 1) : bench 5.31 appelle TOUJOURS
+  # « supervisorctl status » après l'installation d'une app (bench.reload), puis « sudo supervisorctl status » si le
+  # premier échoue autrement que par « introuvable » (127). Le supervisorctl de l'admission de PRODUCTION existe sur
+  # ce serveur : sans bouchon, bench le toucherait puis tenterait sudo (vu le 17/12, premier bench init d'E8 : sudo
+  # refusé au compte, sans effet). Le bouchon, premier du PATH du compte, rend 127 : bench le croit absent et passe.
+  local bouchon="$ROOT/outils/bin/supervisorctl"
+  if [ -e "$bouchon" ]; then
+    grep -q 'exit 127' "$bouchon" || die "$bouchon existe et n'est pas le bouchon attendu"
+  else
+    printf '#!/bin/sh\n# Bouchon (L2, repris par MANDAT-19 pour E8) : aucun supervisor dans ce compte ; bench doit le croire\n# absent (127) et ne jamais toucher le supervisorctl de l'"'"'admission de production.\nexit 127\n' \
+      >"$bouchon.neuf"
+    chmod 755 "$bouchon.neuf"
+    mv "$bouchon.neuf" "$bouchon"
+    step "posé : le bouchon supervisorctl (code 127), premier du PATH du compte"
+  fi
+  command -v supervisorctl | grep -qx "$bouchon" || die "le bouchon supervisorctl n'est pas premier du PATH"
+  [ "$(supervisorctl status >/dev/null 2>&1; echo $?)" = 127 ] || die "le bouchon supervisorctl ne rend pas 127"
   command -v bench >/dev/null || die "bench absent de l'outillage"
   command -v "$PYTHON" >/dev/null || die "$PYTHON absent de l'outillage"
   command -v redis-cli >/dev/null || die "redis-cli absent de l'outillage"
@@ -143,7 +160,10 @@ faire_bench() {
     step "bench init (Frappe $FRAPPE_REF, $PYTHON ; ni assets, ni Procfile, ni configuration Redis du bench)"
     bench init "$BENCH" --frappe-branch "$FRAPPE_REF" --python "$PYTHON" --skip-assets --no-backups --no-procfile \
       --skip-redis-config-generation --verbose </dev/null
+    # Témoin d'un init allé au bout : un init qui meurt en route laisse env/ derrière lui (vu le 17/12).
+    : >"$BENCH/.init-complet"
   fi
+  [ -e "$BENCH/.init-complet" ] || die "$BENCH : bench init n'est pas allé au bout (pas de témoin) — le retirer, puis relancer"
   cd "$BENCH"
   [ "$(git -C apps/frappe rev-parse HEAD)" = "$FRAPPE_COMMIT" ] || die "Frappe n'est pas au commit de $FRAPPE_REF"
   step "configuration : la socket du compte, Redis à mot de passe (écrit par le processus), port web jamais servi"
